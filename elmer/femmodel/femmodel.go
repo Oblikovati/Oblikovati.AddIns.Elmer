@@ -37,18 +37,31 @@ func newDefaultMesh() MeshObject {
 	return MeshObject{Order: 2, MaxSizeMM: 5}
 }
 
-// MaterialObject is the M1 single material assignment, applied to the whole body (per-body
-// scoping is a later milestone, mirroring ccx/femmodel.MaterialObject's ScopeAll fallback).
+// MaterialObject is the single material assignment applied to the study bodies, carrying
+// structural, thermal, and electrostatic engineering constants that the deck layer converts
+// to SI for ElmerSolver.
 type MaterialObject struct {
-	Name        string
-	YoungGPa    float64
-	Poisson     float64
-	DensityGCm3 float64
+	Name             string
+	YoungGPa         float64
+	Poisson          float64
+	DensityGCm3      float64
+	ConductivityWMK  float64
+	HeatCapacityJkgK float64
+	RelPermittivity  float64
 }
 
-// newDefaultMaterial returns a steel-ish fallback material: 210 GPa, Poisson 0.3, 7.9 g/cm3.
+// newDefaultMaterial returns a steel fallback material: 210 GPa, Poisson 0.3, 7.9 g/cm3,
+// 45 W/(m*K) conductivity, 460 J/(kg*K) specific heat, and unit relative permittivity.
 func newDefaultMaterial() MaterialObject {
-	return MaterialObject{Name: "steel", YoungGPa: 210, Poisson: 0.3, DensityGCm3: 7.9}
+	return MaterialObject{
+		Name:             "steel",
+		YoungGPa:         210,
+		Poisson:          0.3,
+		DensityGCm3:      7.9,
+		ConductivityWMK:  45,
+		HeatCapacityJkgK: 460,
+		RelPermittivity:  1.0,
+	}
 }
 
 // EquationObject is one Elmer <Solver> equation block. Kind selects the physics ("elasticity" in
@@ -90,32 +103,39 @@ func DefaultElasticityEquation() EquationObject {
 	}
 }
 
-// LoadDefaults holds the study's default load — the numbers the implicit convention applies to
-// the loaded faces at solve time. LoadType selects which of the two fields is active
-// ("force" | "pressure"); it is a neutral string here, cast at the pipeline layer.
+// LoadDefaults holds the study's default boundary magnitudes in engineering units: force (N),
+// pressure (MPa), fixed temperature (K), thermal power (W), and electric potential (V).
+// LoadType selects the active structural or multiphysics boundary condition kind.
 type LoadDefaults struct {
-	LoadType    string
-	LoadN       float64
-	PressureMPa float64
+	LoadType     string
+	LoadN        float64
+	PressureMPa  float64
+	TemperatureK float64
+	HeatPowerW   float64
+	PotentialV   float64
 }
 
-// newDefaultLoadDefaults returns the M1 default: a 1000 N force load.
+// newDefaultLoadDefaults returns the default template: a 1000 N force load plus ready-to-use
+// thermal (350 K, 50 W) and electrostatic (12 V) engineering defaults.
 func newDefaultLoadDefaults() LoadDefaults {
-	return LoadDefaults{LoadType: "force", LoadN: 1000}
+	return LoadDefaults{
+		LoadType:     "force",
+		LoadN:        1000,
+		TemperatureK: 350,
+		HeatPowerW:   50,
+		PotentialV:   12,
+	}
 }
 
-// Analysis is the root aggregate: exactly one Solver, Mesh, and default Material, one or more
-// Equations (M1 seeds exactly one elasticity equation — Elmer is equation-centric, so this stays
-// a slice from day one), and one LoadDefaults template. There is no flat-settings "extras"
-// escape hatch: the aggregate is the sole source of truth the pipeline projects from (see
-// elmer.projectAnalysis). Mutators replace whole value objects; Equations() defensively copies
-// so a caller cannot mutate the aggregate by aliasing its internal slice.
+// Analysis is the root aggregate: one Solver, Mesh, and default Material, one or more coupled
+// Equations, one LoadDefaults template, and optional explicit face-scoped Boundaries.
 type Analysis struct {
 	solver       SolverObject
 	mesh         MeshObject
 	material     MaterialObject
 	equations    []EquationObject
 	loadDefaults LoadDefaults
+	boundaries   []BoundaryObject
 }
 
 // NewDefaultAnalysis returns the M1 reference study: steady-state Cartesian 3D solved in one

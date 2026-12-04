@@ -7,76 +7,208 @@ import (
 	"oblikovati.org/api/wire"
 )
 
-// RunStudyCommandID is the host command the add-in registers on the Part ribbon; firing it (a
-// ribbon click, the study panel's Run button, or the MCP bridge's execute_command) runs the
-// FEA study on the active document.
-const RunStudyCommandID = "Elmer.RunStudy"
+// EnvironmentID is the reverse-DNS Parallel Environment id registered by the Elmer workbench.
+const EnvironmentID = "com.oblikovati.elmer.env"
 
-// RunStudyAssemblyCommandID is RunStudyCommandID's Assembly-ribbon twin — see elmerCommands'
-// doc comment for why placing one logical command on two ribbons needs two ids.
-const RunStudyAssemblyCommandID = "Elmer.RunStudy.Assembly"
+// Primary ribbon and panel-action command identifiers owned by the Elmer workbench.
+const (
+	RunStudyCommandID    = "Elmer.RunStudy"
+	AddBCCommandID       = "Elmer.AddBC"
+	ShowPanelCommandID   = "Elmer.ShowPanel"
+	ShowTreeCommandID    = "Elmer.ShowTree"
+	ShowMonitorCommandID = "Elmer.ShowMonitor"
+	FinishElmerCommandID = "Elmer.Finish"
+	ResetStudyCommandID  = "Elmer.ResetStudy"
+)
 
-// ShowPanelCommandID re-opens the study-parameters panel from the Part ribbon. Registered
-// here since M0; dispatched to (*Engine).ShowPanel by engine.go's onCommandStarted (Task 12).
-const ShowPanelCommandID = "Elmer.ShowPanel"
+// Backward-compatible headless aliases preserved for automation/MCP callers that invoke the
+// legacy .Assembly command ids without duplicating visible buttons on the Assembly ribbon.
+const (
+	RunStudyAssemblyCommandID  = "Elmer.RunStudy.Assembly"
+	ShowPanelAssemblyCommandID = "Elmer.ShowPanel.Assembly"
+)
 
-// ShowPanelAssemblyCommandID is ShowPanelCommandID's Assembly-ribbon twin.
-const ShowPanelAssemblyCommandID = "Elmer.ShowPanel.Assembly"
+const (
+	elmerRibbonTab        = "Elmer"
+	elmerStudyCategory    = "Study"
+	elmerWindowsCategory  = "Windows"
+	elmerExitCategory     = "Exit"
+	defaultLeftWidthPx    = 240
+	defaultRightWidthPx   = 300
+	defaultBottomHeightPx = 180
+)
 
-// elmerRibbonTab is Elmer's own document ribbon tab (user directive: Elmer no longer shares
-// the "FEA" tab with sibling FEA add-ins — it gets a dedicated "Elmer" tab, mirroring
-// Oblikovati.AddIns.CAM's dedicated "CAM" tab, camRibbonTab).
-const elmerRibbonTab = "Elmer"
-
-// elmerRibbonPanel is the panel Elmer's commands sit on within its own tab. Named "Study"
-// rather than "Elmer" (which would be redundant with the tab name itself) — following
-// Oblikovati.AddIns.CalculiX's ccx/ribbon_layout.go convention of naming a FEA add-in's panel
-// after what its commands DO ("Solve" there; "Study" here, matching the study panel/commands
-// this add-in actually has).
-const elmerRibbonPanel = "Study"
-
-// elmerCommands is the exhaustive command list, one entry per (action, ribbon) placement.
-// wire.CreateCommandArgs.Ribbon carries exactly one ribbon per commands.create call, and the
-// host's command registry keys purely on id (a duplicate id errors, app.CommandManager.Add) —
-// there is no wire-level equivalent of the GPL host's own multi-ribbon
-// CommandDefinition.WithRibbons(Part, Assembly) built-ins use (e.g. app/commands_sketch.go).
-// So putting one logical action on both the Part and Assembly ribbons over the API needs two
-// distinct ids, each registered once; engine.go's onCommandStarted dispatches both ids of a
-// pair to the same handler, so the command still behaves as one logical action to the user.
-var elmerCommands = []struct {
-	id, name, tip string
-	ribbon        types.RibbonKey
-}{
-	{RunStudyCommandID, "Run Study", "Mesh, solve, and visualize the field results of the active part with Elmer.", types.PartRibbon},
-	{RunStudyAssemblyCommandID, "Run Study", "Mesh, solve, and visualize the field results of the active part with Elmer.", types.AssemblyRibbon},
-	{ShowPanelCommandID, "Study Panel", "Open the Elmer study-parameters panel.", types.PartRibbon},
-	{ShowPanelAssemblyCommandID, "Study Panel", "Open the Elmer study-parameters panel.", types.AssemblyRibbon},
+type commandDef struct {
+	id          string
+	name        string
+	title       string
+	tip         string
+	category    string
+	style       types.ButtonStyle
+	placement   types.CommandPlacement
+	iconSVG     string
+	iconSmall   string
+	environment string
 }
 
-// Start performs the one-time host-facing initialization: register the add-in's commands. It
-// MUST NOT run on the host's session goroutine (host calls there block until the frame loop
-// drains the dispatcher, deadlocking the head) — the cgo shell runs it on its own goroutine.
+var elmerDocumentRibbons = []types.RibbonKey{types.PartRibbon, types.AssemblyRibbon}
+
+var workbenchCommandDefs = []commandDef{
+	{
+		id: RunStudyCommandID, name: "Run Study", title: "Run Elmer Multiphysics Study",
+		tip:      "Volume-mesh active bodies, solve coupled equations in ElmerSolver, and display field results.",
+		category: elmerStudyCategory, style: types.LargeIconButton, placement: types.PlacementRibbon,
+		iconSVG: runStudyIconSVG, environment: EnvironmentID,
+	},
+	{
+		id: AddBCCommandID, name: "Add BC", title: "Add Boundary Condition",
+		tip:      "Assign a structural, thermal, or electrostatic boundary condition to scoped faces.",
+		category: elmerStudyCategory, style: types.LargeIconButton, placement: types.PlacementRibbon,
+		iconSVG: addBCIconSVG, environment: EnvironmentID,
+	},
+	{
+		id: ShowPanelCommandID, name: "Study Panel", title: "Show Elmer Study Panel",
+		tip:      "Show the dockable Elmer multiphysics study inspector on the right dock.",
+		category: elmerWindowsCategory, style: types.SmallIconButton, placement: types.PlacementRibbon,
+		iconSVG: panelIconSVG, iconSmall: panelIconSVG, environment: EnvironmentID,
+	},
+	{
+		id: ShowTreeCommandID, name: "Multiphysics Tree", title: "Show Multiphysics Browser",
+		tip:      "Focus the hierarchical Multiphysics browser pane on the left dock.",
+		category: elmerWindowsCategory, style: types.SmallIconButton, placement: types.PlacementRibbon,
+		iconSVG: treeIconSVG, iconSmall: treeIconSVG, environment: EnvironmentID,
+	},
+	{
+		id: ShowMonitorCommandID, name: "Solver Monitor", title: "Show ElmerSolver Monitor",
+		tip:      "Show the ElmerSolver streaming log and progress monitor on the bottom dock.",
+		category: elmerWindowsCategory, style: types.SmallIconButton, placement: types.PlacementRibbon,
+		iconSVG: logIconSVG, iconSmall: logIconSVG, environment: EnvironmentID,
+	},
+	{
+		id: FinishElmerCommandID, name: "Finish Elmer", title: "Finish Multiphysics Environment",
+		tip:      "Exit the Multiphysics (Elmer) Parallel Environment and restore the modeling layout.",
+		category: elmerExitCategory, style: types.LargeIconButton, placement: types.PlacementRibbon,
+		iconSVG: finishIconSVG, environment: EnvironmentID,
+	},
+	{
+		id: ResetStudyCommandID, name: "Reset Study", title: "Reset Study Parameters",
+		tip:       "Restore default equations, material, mesh, and boundary settings.",
+		placement: types.PlacementPanelAction,
+	},
+	{
+		id: RunStudyAssemblyCommandID, name: "Run Study (Assembly)", title: "Run Study",
+		tip:       "Headless compatibility alias for Elmer.RunStudy.",
+		placement: types.PlacementHeadless,
+	},
+	{
+		id: ShowPanelAssemblyCommandID, name: "Study Panel (Assembly)", title: "Study Panel",
+		tip:       "Headless compatibility alias for Elmer.ShowPanel.",
+		placement: types.PlacementHeadless,
+	},
+}
+
+// EnvironmentSpec returns the Tier 4 Parallel Environment specification and 1+1+1 dock layout
+// for Multiphysics (Elmer).
+//
+// Example:
+//
+//	spec := elmer.EnvironmentSpec()
+//	spec.ID // "com.oblikovati.elmer.env"
+func EnvironmentSpec() wire.EnvironmentSpec {
+	return wire.EnvironmentSpec{
+		ID:           EnvironmentID,
+		DisplayName:  "Multiphysics (Elmer)",
+		Description:  "Coupled structural, thermal, and electrostatic finite-element simulation powered by ElmerSolver.",
+		ExitLabel:    "Finish Elmer",
+		IconSVG:      runStudyIconSVG,
+		IconSmallSVG: treeIconSVG,
+		Ribbons:      append([]types.RibbonKey(nil), elmerDocumentRibbons...),
+		InheritTabs:  []string{"View", "Tools"},
+		Layout:       workspaceLayoutSpec(),
+	}
+}
+
+func workspaceLayoutSpec() *wire.WorkspaceLayoutSpec {
+	return &wire.WorkspaceLayoutSpec{
+		EnvironmentID:     EnvironmentID,
+		LeftBrowserPaneID: TreePaneID,
+		LeftWidthPx:       defaultLeftWidthPx,
+		RightWindowIDs:    []string{PanelID},
+		RightActiveID:     PanelID,
+		RightWidthPx:      defaultRightWidthPx,
+		BottomWindowIDs:   []string{MonitorID},
+		BottomActiveID:    MonitorID,
+		BottomHeightPx:    defaultBottomHeightPx,
+	}
+}
+
+// Start performs one-time host initialization: registers the Parallel Environment, unified
+// multi-ribbon commands, and StartupWithEnvironment 1+1+1 surfaces.
+//
+// Example:
+//
+//	err := eng.Start()
 func (e *Engine) Start() error {
-	return e.RegisterCommands()
+	if err := e.RegisterParallelEnvironment(); err != nil {
+		return err
+	}
+	if err := e.RegisterCommands(); err != nil {
+		return err
+	}
+	return e.initWorkspaceSurfaces()
 }
 
-// RegisterCommands registers every Elmer command on its own "Elmer" ribbon tab, on both the
-// Part and Assembly ribbons (also invokable over the MCP bridge's execute_command). Command
-// actions fire command.started, which Notify dispatches.
+// RegisterParallelEnvironment registers the Multiphysics (Elmer) Tier 4 Parallel Environment.
+//
+// Example:
+//
+//	err := eng.RegisterParallelEnvironment()
+func (e *Engine) RegisterParallelEnvironment() error {
+	_, err := e.api.UI().RegisterParallelEnvironment(EnvironmentSpec())
+	return err
+}
+
+// RegisterCommands registers the unified Part+Assembly ribbon commands plus panel-action and
+// headless compatibility commands.
+//
+// Example:
+//
+//	err := eng.RegisterCommands()
 func (e *Engine) RegisterCommands() error {
-	for _, c := range elmerCommands {
-		if _, err := e.api.Commands().Create(commandArgs(c.id, c.name, c.tip, c.ribbon)); err != nil {
+	for _, def := range workbenchCommandDefs {
+		if _, err := e.api.Commands().Create(buildCommandArgs(def)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// commandArgs builds the host command-registration args, placing the command on Elmer's own
-// "Study" panel of its own "Elmer" ribbon tab, on the given ribbon.
-func commandArgs(id, name, tip string, ribbon types.RibbonKey) wire.CreateCommandArgs {
-	return wire.CreateCommandArgs{
-		ID: id, DisplayName: name, Tooltip: tip,
-		Ribbon: ribbon, Tab: elmerRibbonTab, Category: elmerRibbonPanel,
+// FinishEnvironment exits the Multiphysics (Elmer) Parallel Environment back to CAD modeling.
+//
+// Example:
+//
+//	_, err := eng.FinishEnvironment()
+func (e *Engine) FinishEnvironment() (wire.OKResult, error) {
+	return e.api.UI().ExitParallelEnvironment()
+}
+
+func buildCommandArgs(def commandDef) wire.CreateCommandArgs {
+	args := wire.CreateCommandArgs{
+		ID:              def.id,
+		DisplayName:     def.name,
+		Tooltip:         def.tip,
+		TooltipTitle:    def.title,
+		TooltipExpanded: def.tip,
+		Placement:       def.placement,
 	}
+	if def.placement == types.PlacementRibbon {
+		args.Tab = elmerRibbonTab
+		args.Category = def.category
+		args.ButtonStyle = def.style
+		args.IconSVG = def.iconSVG
+		args.IconSmallSVG = def.iconSmall
+		args.EnvironmentID = def.environment
+		args.Ribbons = append([]types.RibbonKey(nil), elmerDocumentRibbons...)
+	}
+	return args
 }

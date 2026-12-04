@@ -284,15 +284,19 @@ func TestMinMaxSliceEmptyAndNonEmpty(t *testing.T) {
 	}
 }
 
-// TestRampMapperWidensDegenerateRange pins the "hi <= lo" guard: a zero-span field still
-// produces a valid, strictly increasing color ramp.
-func TestRampMapperWidensDegenerateRange(t *testing.T) {
-	m := rampMapper(5, 5)
-	if len(m.Values) == 0 {
-		t.Fatal("rampMapper: no values")
+// TestBuildViewportLegendWidensDegenerateRangeAndShowsPeak verifies buildViewportLegend
+// widens a degenerate lo==hi span while preserving PeakValue, LowerRight placement, and
+// built-in perceptual colormaps.
+func TestBuildViewportLegendWidensDegenerateRangeAndShowsPeak(t *testing.T) {
+	leg := buildViewportLegend("Temperature", "K", "obk.plasma", 350, 350, true)
+	if leg.Max <= leg.Min {
+		t.Fatalf("expected widened legend span, got [%v, %v]", leg.Min, leg.Max)
 	}
-	if m.Values[len(m.Values)-1] <= m.Values[0] {
-		t.Errorf("rampMapper(5,5) values not widened into a valid range: %v", m.Values)
+	if !leg.ShowPeak || leg.PeakValue == nil || *leg.PeakValue != 350 {
+		t.Errorf("PeakValue = %v (ShowPeak=%v), want 350", leg.PeakValue, leg.ShowPeak)
+	}
+	if leg.Placement != "lowerRight" || leg.MapperName != "obk.plasma" {
+		t.Errorf("Placement/MapperName = %q/%q, want lowerRight/obk.plasma", leg.Placement, leg.MapperName)
 	}
 }
 

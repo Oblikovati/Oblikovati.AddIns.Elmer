@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" role="img" aria-label="Multiphysics Tree">
+  <title>Multiphysics Tree</title>
+  <desc>Hierarchical browser tree pane.</desc>
+  <g id="layer-body">
+    <rect x="2" y="2" width="4" height="3.2" rx="0.7" class="f-icon-mod-front s-icon-mod-stroke" fill="#8172FA" stroke="#1D1840" stroke-width="0.9"/>
+    <path d="M4,5.2 V12.5 H7.5 M4,8.6 H7.5" class="s-icon-line-general" fill="none" stroke="#D2D7E2" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <g id="layer-accent">
+    <rect x="7.5" y="7.0" width="6.2" height="3.0" rx="0.7" class="f-icon-sel-front s-icon-sel-stroke" fill="#14B8A6" stroke="#0B2926" stroke-width="0.9"/>
+    <rect x="7.5" y="11.0" width="6.2" height="3.0" rx="0.7" class="f-icon-body-top s-icon-body-stroke" fill="#D2D7E2" stroke="#181B22" stroke-width="0.9"/>
+  </g>
+</svg>

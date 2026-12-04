@@ -41,14 +41,18 @@ func (e *Engine) solidBodies() ([]wire.BodyInfo, error) {
 // are meshed independently, so coincident interfaces between bonded bodies are NOT node-
 // conformal (a documented limitation, mirroring ccx's own).
 func (e *Engine) meshSolidBodies(s StudySettings, solids []wire.BodyInfo, dir string) (*TetMesh, error) {
-	gmshBin, err := resolveGmshBin()
+	mesherFn := e.mesher
+	if mesherFn == nil {
+		mesherFn = defaultVolumeMesher
+	}
+	vm, err := mesherFn()
 	if err != nil {
 		return nil, err
 	}
 	opts := meshOptionsFrom(s)
 	meshes := make([]*TetMesh, 0, len(solids))
 	for i, b := range solids {
-		m, err := e.meshOneBody(gmshBin, opts, b, filepath.Join(dir, fmt.Sprintf("body%d", i)))
+		m, err := e.meshOneBody(vm, opts, b, filepath.Join(dir, fmt.Sprintf("body%d", i)))
 		if err != nil {
 			return nil, err
 		}
@@ -58,7 +62,7 @@ func (e *Engine) meshSolidBodies(s StudySettings, solids []wire.BodyInfo, dir st
 }
 
 // meshOneBody pulls one solid body's surface and volume-meshes it in its own workdir.
-func (e *Engine) meshOneBody(gmshBin string, opts MeshOptions, b wire.BodyInfo, bodyDir string) (*TetMesh, error) {
+func (e *Engine) meshOneBody(vm VolumeMesher, opts MeshOptions, b wire.BodyInfo, bodyDir string) (*TetMesh, error) {
 	surface, err := e.pullSurface(b.Index)
 	if err != nil {
 		return nil, err
@@ -66,7 +70,7 @@ func (e *Engine) meshOneBody(gmshBin string, opts MeshOptions, b wire.BodyInfo, 
 	if err := os.MkdirAll(bodyDir, 0o755); err != nil {
 		return nil, fmt.Errorf("elmer: create body workdir: %w", err)
 	}
-	m, err := NewGmshMesher(gmshBin).Mesh(surface, opts, bodyDir)
+	m, err := vm.Mesh(surface, opts, bodyDir)
 	if err != nil {
 		return nil, fmt.Errorf("elmer: mesh body %d (%s): %w", b.Index, b.Name, err)
 	}

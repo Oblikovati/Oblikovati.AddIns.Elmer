@@ -37,6 +37,9 @@ const maxConstraintGlyphs = 24
 // arrows on the rest, mirroring the support/load symbols a dedicated FEA setup shows.
 // Coordinates are converted from the mesh's metres back to host model units (cm).
 func (e *Engine) renderConstraints(mesh *TetMesh, groups *FaceGroups, faces []string, load femmodel.LoadDefaults) error {
+	if len(faces) == 0 {
+		return nil
+	}
 	index := mesh.nodeByID()
 	length := glyphScale(mesh)
 	if err := e.drawSupports(groups.Nodes[faces[0]], index, length); err != nil {
@@ -47,18 +50,18 @@ func (e *Engine) renderConstraints(mesh *TetMesh, groups *FaceGroups, faces []st
 
 // drawSupports paints a solid cyan cube at each fixed-face node.
 func (e *Engine) drawSupports(nodes []int, index map[int]Node, length float64) error {
-	return e.drawCubes(supportsClientID, supportColor, nodes, index, length)
+	return e.drawCubes(supportsClientID, supportColor, types.OverlayRoleSupport, nodes, index, length)
 }
 
 // drawCubes paints a solid cube of the given colour at each node, under the given client
 // group — the shared glyph for "this face is pinned".
-func (e *Engine) drawCubes(clientID string, color []float32, nodes []int, index map[int]Node, length float64) error {
+func (e *Engine) drawCubes(clientID string, color []float32, role types.OverlayColorRole, nodes []int, index map[int]Node, length float64) error {
 	g := &glyphMesh{}
 	half := length * 0.16
 	for _, nid := range sampleNodes(nodes, maxConstraintGlyphs) {
 		g.cube(modelPoint(index[nid]), half)
 	}
-	return e.pushGlyphs(clientID, g, color)
+	return e.pushGlyphs(clientID, g, color, role)
 }
 
 // drawLoads paints a solid arrow at each loaded-face node, pointing along the load
@@ -71,7 +74,7 @@ func (e *Engine) drawLoads(groups *FaceGroups, faces []string, load femmodel.Loa
 			g.arrow(modelPoint(index[nid]), dir, length)
 		}
 	}
-	return e.pushGlyphs(loadsClientID, g, loadColor)
+	return e.pushGlyphs(loadsClientID, g, loadColor, types.OverlayRoleLoad)
 }
 
 // loadDirection returns the load arrow's direction: -Z for a force load (deck.go's fixed
@@ -86,7 +89,7 @@ func loadDirection(load femmodel.LoadDefaults, outwardNormal [3]float64) [3]floa
 
 // pushGlyphs pushes a glyph mesh as a lit, OnTop client-graphics group so the aids render
 // above the depth-tested geometry and the result flood-plot overlay.
-func (e *Engine) pushGlyphs(clientID string, g *glyphMesh, color []float32) error {
+func (e *Engine) pushGlyphs(clientID string, g *glyphMesh, color []float32, role types.OverlayColorRole) error {
 	if len(g.idx) == 0 {
 		return nil
 	}
@@ -96,6 +99,7 @@ func (e *Engine) pushGlyphs(clientID string, g *glyphMesh, color []float32) erro
 		Indices:     g.idx,
 		Normals:     g.normals,
 		Color:       color,
+		ColorRole:   role,
 	}))
 	return err
 }
