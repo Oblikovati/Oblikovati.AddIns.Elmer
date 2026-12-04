@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" role="img" aria-label="Run Elmer Multiphysics Study">
+  <title>Run Elmer Multiphysics Study</title>
+  <desc>Generate mesh, solve coupled Elasticity / Heat / Electrostatics equations in ElmerSolver, and display field.</desc>
+  <g id="layer-body">
+    <polygon points="15,4.5 26,10 15,15.5 4,10" class="f-icon-surf-top s-icon-surf-stroke" fill="#FDE08A" stroke="#2E1D05" stroke-width="1.15" stroke-linejoin="round"/>
+    <polygon points="4,10 15,15.5 15,27 4,21.5" class="f-icon-mod-front s-icon-mod-stroke" fill="#8172FA" stroke="#1D1840" stroke-width="1.15" stroke-linejoin="round"/>
+    <polygon points="26,10 15,15.5 15,27 26,21.5" class="f-icon-body-side s-icon-body-stroke" fill="#677084" stroke="#181B22" stroke-width="1.15" stroke-linejoin="round"/>
+  </g>
+  <g id="layer-accent">
+    <path d="M17.5,18 C19.5,16 21.5,20 23.8,18" fill="none" class="s-accent-selection-bright" stroke="#2DD4BF" stroke-width="1.5" stroke-linecap="round"/>
+  </g>
+  <g id="layer-badge">
+    <circle class="f-icon-cutout" cx="25.0" cy="25.0" r="5.8" fill="#121317"/>
+    <circle class="f-status-success" cx="25.0" cy="25.0" r="4.6" fill="#22C55E" stroke="#0B2E18" stroke-width="0.9"/>
+    <polygon points="23.6,22.7 27.4,25.0 23.6,27.3" fill="#FFFFFF"/>
+  </g>
+</svg>

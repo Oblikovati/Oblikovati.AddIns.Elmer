@@ -4,46 +4,79 @@ package elmer
 
 import "oblikovati.org/elmer/elmer/femmodel"
 
-// StudySettings is the flat, solve-time view of a femmodel.Analysis: exactly the fields the sif
-// builder and mesh pipeline (Tasks 8+) read. femmodel.Analysis stays the sole source of truth —
-// there is no flat-settings "extras" mechanism — this is a read-only snapshot taken once per
-// study run, never written back into the aggregate.
+// StudySettings is the flat, comparable solve-time snapshot of a femmodel.Analysis:
+// structural, thermal, and electrostatic equation states, mesh settings, material
+// constants, and engineering boundary-load defaults.
 type StudySettings struct {
-	Simulation femmodel.SolverObject
-	Mesh       femmodel.MeshObject
-	Material   femmodel.MaterialObject
-	Equation   femmodel.EquationObject
-	Load       femmodel.LoadDefaults
+	Simulation            femmodel.SolverObject
+	Mesh                  femmodel.MeshObject
+	Material              femmodel.MaterialObject
+	Equation              femmodel.EquationObject
+	ElasticityDisabled    bool
+	HeatEnabled           bool
+	HeatEquation          femmodel.EquationObject
+	ElectrostaticsEnabled bool
+	ElectroEquation       femmodel.EquationObject
+	Load                  femmodel.LoadDefaults
 }
 
-// projectAnalysis flattens a femmodel.Analysis into the StudySettings the pipeline consumes.
-// M1 seeds exactly one equation via NewDefaultAnalysis (Analysis.SetEquation never removes it,
-// so a *constructed* aggregate's index 0 always exists); a multi-equation aggregate widens this
-// projection in a later milestone. A legally-constructible zero-value femmodel.Analysis{} (e.g.
-// from a caller that skips NewDefaultAnalysis) carries a nil Equations() slice instead — rather
-// than index out of range, projectAnalysis degrades gracefully to the same seeded default
-// elasticity equation NewDefaultAnalysis itself uses, so the projection is always deterministic.
+// ElasticityEnabled reports whether the structural StressSolver equation is active.
+//
+// Example:
+//
+//	on := settings.ElasticityEnabled() // true
+func (s StudySettings) ElasticityEnabled() bool {
+	return !s.ElasticityDisabled
+}
+
+// projectAnalysis flattens a femmodel.Analysis into the StudySettings snapshot the
+// pipeline consumes. Zero-value Analysis instances degrade deterministically to the
+// seeded default elasticity equation.
 //
 // Example:
 //
 //	settings := projectAnalysis(femmodel.NewDefaultAnalysis())
 //	settings.Equation.Kind // "elasticity"
 func projectAnalysis(a *femmodel.Analysis) StudySettings {
+	eq, elastDisabled := elasticityProjection(a)
+	heatEq, heatOn := optionalEquation(a, femmodel.EquationHeat)
+	elecEq, elecOn := optionalEquation(a, femmodel.EquationElectrostatics)
 	return StudySettings{
-		Simulation: a.Solver(),
-		Mesh:       a.Mesh(),
-		Material:   a.DefaultMaterial(),
-		Equation:   equationOrDefault(a),
-		Load:       a.LoadDefaults(),
+		Simulation:            a.Solver(),
+		Mesh:                  a.Mesh(),
+		Material:              a.DefaultMaterial(),
+		Equation:              eq,
+		ElasticityDisabled:    elastDisabled,
+		HeatEnabled:           heatOn,
+		HeatEquation:          heatEq,
+		ElectrostaticsEnabled: elecOn,
+		ElectroEquation:       elecEq,
+		Load:                  a.LoadDefaults(),
 	}
 }
 
-// equationOrDefault returns the aggregate's first equation, or femmodel.DefaultElasticityEquation
-// when the aggregate carries none — the zero-value-Analysis degradation path documented on
-// projectAnalysis.
-func equationOrDefault(a *femmodel.Analysis) femmodel.EquationObject {
-	if eqs := a.Equations(); len(eqs) > 0 {
-		return eqs[0]
+func elasticityProjection(a *femmodel.Analysis) (femmodel.EquationObject, bool) {
+	eqs := a.Equations()
+	if len(eqs) == 0 {
+		return femmodel.DefaultElasticityEquation(), false
 	}
-	return femmodel.DefaultElasticityEquation()
+	for _, eq := range eqs {
+		if eq.Kind == femmodel.EquationElasticity {
+			return eq, false
+		}
+	}
+	// Preserve single-equation custom tests that mutated index 0 directly.
+	if len(eqs) == 1 && eqs[0].Kind != femmodel.EquationHeat && eqs[0].Kind != femmodel.EquationElectrostatics {
+		return eqs[0], false
+	}
+	return femmodel.DefaultElasticityEquation(), true
+}
+
+func optionalEquation(a *femmodel.Analysis, kind string) (femmodel.EquationObject, bool) {
+	for _, eq := range a.Equations() {
+		if eq.Kind == kind {
+			return eq, true
+		}
+	}
+	return femmodel.EquationObject{}, false
 }

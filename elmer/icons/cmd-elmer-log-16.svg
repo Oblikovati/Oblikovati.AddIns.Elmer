@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" role="img" aria-label="ElmerSolver Monitor">
+  <title>ElmerSolver Monitor</title>
+  <desc>Solver log and convergence monitor.</desc>
+  <g id="layer-body">
+    <rect x="1.8" y="2.5" width="12.4" height="11" rx="1.4" class="f-icon-void-side s-icon-body-stroke" fill="#3A404F" stroke="#181B22" stroke-width="1.0"/>
+  </g>
+  <g id="layer-accent">
+    <polyline points="3.4,10.5 6.0,7.2 8.4,8.8 12.5,4.8" fill="none" class="s-accent-selection-bright" stroke="#2DD4BF" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="3.4" y1="11.8" x2="12.6" y2="11.8" class="s-status-success" stroke="#22C55E" stroke-width="1.1" stroke-linecap="round"/>
+  </g>
+</svg>

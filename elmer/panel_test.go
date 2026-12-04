@@ -76,19 +76,24 @@ func TestShowPanelSetsDockableWindow(t *testing.T) {
 	}
 }
 
-// TestPanelControlsIncludeRunButton pins panelControls' Run button: id "run", bound to
-// RunStudyCommandID, so a click actually fires the study.
-func TestPanelControlsIncludeRunButton(t *testing.T) {
-	controls := panelControls(StudySettings{}, resultFieldVonMises)
-	for _, c := range controls {
-		if c.ID == "run" {
-			if c.CommandID != RunStudyCommandID {
-				t.Fatalf("Run button CommandID = %q, want %q", c.CommandID, RunStudyCommandID)
-			}
-			return
-		}
+// TestStudyPanelSpecPinsFooterAndAccordions pins the right-dock Study Panel contract:
+// PreferredWidth 300, StartupWithEnvironment, three PanelAccordions, and pinned
+// PanelFooterSpec wired to RunStudyCommandID, ResetStudyCommandID, and AddBCCommandID.
+func TestStudyPanelSpecPinsFooterAndAccordions(t *testing.T) {
+	e := NewEngine(nil)
+	spec := e.StudyPanelSpec(true)
+	if spec.Footer == nil || spec.Footer.PrimaryCommandID != RunStudyCommandID {
+		t.Fatalf("Footer = %+v, want PrimaryCommandID=%q", spec.Footer, RunStudyCommandID)
 	}
-	t.Fatal("panelControls: no Run button found")
+	if spec.Footer.SecondaryCommandID != ResetStudyCommandID || spec.Footer.ApplyNewCommandID != AddBCCommandID {
+		t.Fatalf("Footer secondary/applyNew = %+v", spec.Footer)
+	}
+	if spec.Placement == nil || spec.Placement.PreferredWidth != 300 {
+		t.Fatalf("Placement = %+v, want PreferredWidth=300", spec.Placement)
+	}
+	if len(spec.Controls) != 3 {
+		t.Fatalf("accordion count = %d, want 3", len(spec.Controls))
+	}
 }
 
 // TestNotifyPanelValueChangedRoutesToAggregate proves the wire-level event path: a

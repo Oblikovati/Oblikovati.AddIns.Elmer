@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" role="img" aria-label="Elmer Study Panel">
+  <title>Elmer Study Panel</title>
+  <desc>Dockable right-hand property inspector.</desc>
+  <g id="layer-body">
+    <rect x="2" y="2" width="12" height="12" rx="1.6" class="f-icon-body-front s-icon-body-stroke" fill="#9EA6B8" stroke="#181B22" stroke-width="1.0"/>
+    <rect x="3.2" y="3.2" width="4.6" height="9.6" rx="0.6" class="f-icon-void-side" fill="#3A404F"/>
+  </g>
+  <g id="layer-accent">
+    <rect x="8.6" y="3.2" width="4.2" height="9.6" rx="0.6" class="f-icon-mod-top" fill="#B4AAFF"/>
+    <line x1="9.4" y1="5.4" x2="12.0" y2="5.4" class="s-icon-mod-stroke" stroke="#1D1840" stroke-width="1.0" stroke-linecap="round"/>
+    <line x1="9.4" y1="8.0" x2="12.0" y2="8.0" class="s-icon-mod-stroke" stroke="#1D1840" stroke-width="1.0" stroke-linecap="round"/>
+  </g>
+</svg>

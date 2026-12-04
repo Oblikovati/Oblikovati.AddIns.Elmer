@@ -2,7 +2,11 @@
 
 package elmer
 
-import "testing"
+import (
+	"os"
+	"os/exec"
+	"testing"
+)
 
 // Cloned from Oblikovati.AddIns.CalculiX's ccx/volumemesh_test.go (package ccx -> elmer
 // only), with the scale-dependent assertions unaffected — boxSurface builds coordinates
@@ -13,12 +17,17 @@ import "testing"
 
 // requireGmsh resolves the vendored gmsh binary, skipping the test when it hasn't been
 // built locally (mirrors elmer/meshfmt/elmergrid_test.go's requireElmerGrid pattern; CI's
-// solvers job always has it built).
+// solvers job always has it built and sets OBK_GMSH_BIN).
 func requireGmsh(t *testing.T) string {
 	t.Helper()
 	bin, err := resolveGmshBin()
 	if err != nil {
 		t.Skipf("gmsh not available: %v", err)
+	}
+	if os.Getenv("OBK_GMSH_BIN") == "" {
+		if err := exec.Command(bin, "-version").Run(); err != nil {
+			t.Skipf("gmsh on PATH (%s) is not runnable: %v", bin, err)
+		}
 	}
 	return bin
 }
