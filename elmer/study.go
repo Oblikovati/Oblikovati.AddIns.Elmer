@@ -8,10 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"oblikovati.org/api/types"
 	"oblikovati.org/api/wire"
+	"oblikovati.org/elmer/elmer/equations"
 	"oblikovati.org/elmer/elmer/femmodel"
 	"oblikovati.org/elmer/elmer/meshfmt"
 	"oblikovati.org/elmer/elmer/vtu"
@@ -26,10 +28,6 @@ type StudyResult struct {
 }
 
 // Summary renders the one-line status message for the completed study.
-//
-// Example:
-//
-//	msg := res.Summary()
 func (r StudyResult) Summary() string {
 	return fmt.Sprintf("Elmer: %s %.4g..%.4g %s", r.FieldLabel, r.Min, r.Max, r.Unit)
 }
@@ -42,7 +40,7 @@ func (e *Engine) runStudy() (StudyResult, error) {
 	if err := validateStudySettings(s); err != nil {
 		return StudyResult{}, err
 	}
-	faces, explicit, err := e.studyBoundaryInputs()
+	faces, explicit, err := e.studyBoundaryInputs(s)
 	if err != nil {
 		return StudyResult{}, err
 	}
@@ -66,8 +64,12 @@ func (e *Engine) executeStudyInDir(dir string, s StudySettings, faces []string, 
 	return result, err
 }
 
-func (e *Engine) studyBoundaryInputs() ([]string, []femmodel.BoundaryObject, error) {
-	explicit := activeExplicitBoundaries(e.explicitBoundaries())
+func (e *Engine) studyBoundaryInputs(s StudySettings) ([]string, []femmodel.BoundaryObject, error) {
+	allExplicit := e.explicitBoundaries()
+	if err := validateExplicitPrerequisites(s, allExplicit); err != nil {
+		return nil, nil, err
+	}
+	explicit := activeExplicitBoundaries(allExplicit)
 	if len(explicit) > 0 {
 		faces := uniqueExplicitFaceKeys(explicit)
 		if len(faces) == 0 {
@@ -131,7 +133,7 @@ func (e *Engine) runStudyIn(dir string, s StudySettings, faces []string, explici
 		return StudyResult{}, err
 	}
 	e.cacheSolvedArtifacts(mesh, res)
-	out, err := e.renderStudy(mesh, groups, faces, s.Load, res)
+	out, err := e.renderStudy(s, mesh, groups, faces, res)
 	if err == nil {
 		e.updateMonitorProgress(1.0, out.Summary())
 	}
@@ -143,6 +145,7 @@ func (e *Engine) meshAndWriteStudy(dir string, s *StudySettings, faces []string,
 	if err != nil {
 		return nil, nil, err
 	}
+	bodyMats := e.resolveBodyMaterials(solids, s.Material)
 	mesh, err := e.meshSolidBodies(*s, solids, dir)
 	if err != nil {
 		return nil, nil, err
@@ -151,13 +154,16 @@ func (e *Engine) meshAndWriteStudy(dir string, s *StudySettings, faces []string,
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := writeDeckAndMesh(dir, s, mesh, groups, faces, explicit, len(solids)); err != nil {
+	if err := writeDeckAndMesh(dir, s, mesh, groups, faces, explicit, len(solids), bodyMats); err != nil {
 		return nil, nil, err
 	}
 	return mesh, groups, nil
 }
 
-func writeDeckAndMesh(dir string, s *StudySettings, mesh *TetMesh, groups *FaceGroups, faces []string, explicit []femmodel.BoundaryObject, bodyCount int) error {
+func writeDeckAndMesh(
+	dir string, s *StudySettings, mesh *TetMesh, groups *FaceGroups, faces []string,
+	explicit []femmodel.BoundaryObject, bodyCount int, bodyMats map[int]femmodel.MaterialObject,
+) error {
 	bound := boundFacesFrom(faces)
 	meshOut, bcs, err := exportMesh(mesh, groups, bound)
 	if err != nil {
@@ -166,7 +172,8 @@ func writeDeckAndMesh(dir string, s *StudySettings, mesh *TetMesh, groups *FaceG
 	if err := meshfmt.Write(dir, meshOut); err != nil {
 		return err
 	}
-	resolved := resolveAllConstraints(s, bcs, faces, explicit)
+	resolved := resolveAllConstraints(s, bcs, groups, faces, explicit)
+	resolved.BodyMaterials = bodyMats
 	b, err := buildDeck(*s, bodyIDs(bodyCount), bcs, resolved)
 	if err != nil {
 		return err
@@ -174,16 +181,32 @@ func writeDeckAndMesh(dir string, s *StudySettings, mesh *TetMesh, groups *FaceG
 	return writeDeckFiles(dir, b)
 }
 
-func resolveAllConstraints(s *StudySettings, bcs map[string]int, faces []string, explicit []femmodel.BoundaryObject) resolvedConstraints {
+func resolveAllConstraints(s *StudySettings, bcs map[string]int, groups *FaceGroups, faces []string, explicit []femmodel.BoundaryObject) resolvedConstraints {
 	if len(explicit) == 0 {
-		return resolveConstraints(s.Load, bcs, faces)
+		r := resolveConstraints(s.Load, bcs, faces)
+		r.HeatAreaM2 = sumFaceAreas(groups, faces[1:])
+		return r
 	}
 	var resolved resolvedConstraints
 	for _, bc := range explicit {
 		ids := boundaryIDsForRefs(bc.FaceRefs, bcs)
-		applyExplicitBCToResolved(&resolved, &s.Load, bc, ids)
+		if len(ids) == 0 {
+			continue
+		}
+		applyExplicitBCToResolved(&resolved, bc, ids)
 	}
 	return resolved
+}
+
+func sumFaceAreas(groups *FaceGroups, keys []string) float64 {
+	if groups == nil || len(groups.Areas) == 0 {
+		return 0
+	}
+	var total float64
+	for _, k := range keys {
+		total += groups.Areas[k]
+	}
+	return total
 }
 
 func boundaryIDsForRefs(refs []string, bcs map[string]int) []int {
@@ -196,26 +219,72 @@ func boundaryIDsForRefs(refs []string, bcs map[string]int) []int {
 	return ids
 }
 
-func applyExplicitBCToResolved(r *resolvedConstraints, load *femmodel.LoadDefaults, bc femmodel.BoundaryObject, ids []int) {
+func applyExplicitBCToResolved(r *resolvedConstraints, bc femmodel.BoundaryObject, ids []int) {
+	if applyThermalOrElectroBC(r, bc, ids) {
+		return
+	}
 	switch bc.Kind {
 	case "fixed":
 		r.Fixed = append(r.Fixed, ids...)
 	case "pressure":
-		r.Pressure = append(r.Pressure, ids...)
-		load.PressureMPa = bc.PressureMPa
-	case "temperature":
-		r.Temperature = append(r.Temperature, ids...)
-		load.TemperatureK = bc.TemperatureK
-	case "heat_flux":
-		r.HeatFlux = append(r.HeatFlux, ids...)
-		load.HeatPowerW = bc.HeatPowerW
-	case "potential":
-		r.Potential = append(r.Potential, ids...)
-		load.PotentialV = bc.PotentialV
+		r.PressureLoads = append(r.PressureLoads, equations.PressureBC{BIDs: ids, PressurePa: MPaToPa(bc.PressureMPa), Reversed: bc.Reversed})
+	case "displacement", "roller":
+		r.DisplacementBCs = append(r.DisplacementBCs, equations.DisplacementBC{BIDs: ids, X: bc.DispX, Y: bc.DispY, Z: bc.DispZ, NormalTangential: bc.NormalTangential || bc.Kind == "roller"})
+	case "spring":
+		r.SpringBCs = append(r.SpringBCs, equations.SpringBC{BIDs: ids, Stiffness: bc.SpringStiffness})
 	default:
-		r.Force = append(r.Force, ids...)
-		load.LoadN = bc.ForceN
+		r.ForceLoads = append(r.ForceLoads, equations.ForceBC{BIDs: ids, ForceN: bcForceVector(bc)})
 	}
+}
+
+func applyThermalOrElectroBC(r *resolvedConstraints, bc femmodel.BoundaryObject, ids []int) bool {
+	if applyThermalBC(r, bc, ids) {
+		return true
+	}
+	return applyElectroBC(r, bc, ids)
+}
+
+func applyThermalBC(r *resolvedConstraints, bc femmodel.BoundaryObject, ids []int) bool {
+	switch bc.Kind {
+	case "temperature":
+		r.TempBCs = append(r.TempBCs, equations.TemperatureBC{BIDs: ids, TemperatureK: bc.TemperatureK})
+	case "heat_flux":
+		r.HeatFluxBCs = append(r.HeatFluxBCs, equations.HeatFluxBC{BIDs: ids, PowerW: bc.HeatPowerW, FluxWM2: bc.HeatFluxWM2})
+	case "convection":
+		r.ConvectionBCs = append(r.ConvectionBCs, equations.ConvectionBC{BIDs: ids, HTC: bc.ConvectionHTC, ExternalTempK: bc.ExternalTempK})
+	case "radiation":
+		r.RadiationBCs = append(r.RadiationBCs, equations.RadiationBC{BIDs: ids, Emissivity: bc.Emissivity, ExternalTempK: bc.ExternalTempK, Mode: bc.RadiationMode})
+	default:
+		return false
+	}
+	return true
+}
+
+func applyElectroBC(r *resolvedConstraints, bc femmodel.BoundaryObject, ids []int) bool {
+	switch bc.Kind {
+	case "ground":
+		r.Ground = append(r.Ground, ids...)
+	case "potential":
+		r.PotentialBCs = append(r.PotentialBCs, equations.PotentialBC{BIDs: ids, PotentialV: bc.PotentialV})
+	case "electric_flux":
+		r.ElectricFluxBCs = append(r.ElectricFluxBCs, equations.ElectricFluxBC{BIDs: ids, FluxCM2: bc.ElectricFlux})
+	case "surface_charge":
+		r.SurfaceChargeBCs = append(r.SurfaceChargeBCs, equations.SurfaceChargeBC{BIDs: ids, ChargeCM2: bc.SurfaceCharge})
+	case "infinity":
+		r.InfinityBIDs = append(r.InfinityBIDs, ids...)
+	default:
+		return false
+	}
+	return true
+}
+
+func bcForceVector(bc femmodel.BoundaryObject) [3]float64 {
+	dir := bc.ForceDir
+	if dir == [3]float64{} {
+		return [3]float64{0, 0, -bc.ForceN}
+	}
+	u := normalize(dir)
+	return [3]float64{u[0] * bc.ForceN, u[1] * bc.ForceN, u[2] * bc.ForceN}
 }
 
 func (e *Engine) solveAndRead(dir string) (*vtu.Result, error) {
@@ -257,34 +326,16 @@ func (e *Engine) runSolverInDir(dir string) (string, error) {
 	})
 }
 
-func (e *Engine) renderStudy(mesh *TetMesh, groups *FaceGroups, faces []string, load femmodel.LoadDefaults, res *vtu.Result) (StudyResult, error) {
-	result, err := e.renderResult(mesh, res, e.resultFieldKind())
+func (e *Engine) renderStudy(s StudySettings, mesh *TetMesh, groups *FaceGroups, faces []string, res *vtu.Result) (StudyResult, error) {
+	field := defaultResultFieldFor(s, e.resultFieldKind())
+	result, err := e.renderResult(mesh, res, field)
 	if err != nil {
 		return StudyResult{}, fmt.Errorf("elmer: render result: %w", err)
 	}
-	if err := e.renderConstraints(mesh, groups, faces, load); err != nil {
+	if err := e.renderConstraints(mesh, groups, faces, s.Load); err != nil {
 		return StudyResult{}, fmt.Errorf("elmer: render constraints: %w", err)
 	}
 	return result, nil
-}
-
-func validateStudySettings(s StudySettings) error {
-	if !s.ElasticityEnabled() && !s.HeatEnabled && !s.ElectrostaticsEnabled {
-		return fmt.Errorf("elmer: no coupled equations enabled, want at least one active equation")
-	}
-	if s.Mesh.Order != 1 && s.Mesh.Order != 2 {
-		return fmt.Errorf("elmer: mesh element order %d is invalid, want 1 (linear) or 2 (quadratic)", s.Mesh.Order)
-	}
-	if s.Mesh.MaxSizeMM <= 0 {
-		return fmt.Errorf("elmer: mesh element size %v mm is invalid, want a positive value", s.Mesh.MaxSizeMM)
-	}
-	if s.Material.YoungGPa <= 0 {
-		return fmt.Errorf("elmer: material Young's modulus %v GPa is invalid, want a positive value", s.Material.YoungGPa)
-	}
-	if s.Material.Poisson < 0 || s.Material.Poisson >= 0.5 {
-		return fmt.Errorf("elmer: material Poisson's ratio %v is invalid, want 0 <= v < 0.5", s.Material.Poisson)
-	}
-	return nil
 }
 
 func (e *Engine) selectedFaces() ([]string, error) {
@@ -347,6 +398,8 @@ func appendTemplateConstraint(r *resolvedConstraints, kind string, bid int) {
 		r.Temperature = append(r.Temperature, bid)
 	case "heat_flux":
 		r.HeatFlux = append(r.HeatFlux, bid)
+	case "ground":
+		r.Ground = append(r.Ground, bid)
 	case "potential":
 		r.Potential = append(r.Potential, bid)
 	default:
@@ -374,6 +427,27 @@ func latestVTUFile(dir string) (string, error) {
 	if len(matches) == 0 {
 		return "", fmt.Errorf("elmer: no case*.vtu result file found in %s", dir)
 	}
-	sort.Strings(matches)
+	sort.Slice(matches, func(i, j int) bool {
+		return vtuStepLess(matches[i], matches[j])
+	})
 	return matches[len(matches)-1], nil
+}
+
+func vtuStepLess(a, b string) bool {
+	sa, oka := vtuStepNumber(filepath.Base(a))
+	sb, okb := vtuStepNumber(filepath.Base(b))
+	if oka && okb && sa != sb {
+		return sa < sb
+	}
+	return a < b
+}
+
+func vtuStepNumber(base string) (int, bool) {
+	name := strings.TrimSuffix(base, ".vtu")
+	idx := strings.LastIndex(name, "_t")
+	if idx < 0 {
+		return 0, false
+	}
+	n, err := strconv.Atoi(name[idx+2:])
+	return n, err == nil
 }

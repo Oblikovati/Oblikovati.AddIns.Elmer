@@ -119,11 +119,11 @@ func TestBuildDeckRejectsUnsupportedCoordinateSystem(t *testing.T) {
 // SimulationType.
 func TestBuildDeckRejectsUnsupportedSimulationType(t *testing.T) {
 	s := cantileverSettings()
-	s.Simulation.SimulationType = "transient"
+	s.Simulation.SimulationType = "unknown-mode"
 
 	_, err := buildDeck(s, []int{1}, map[string]int{"fixedFace": 1}, resolvedConstraints{Fixed: []int{1}})
-	if err == nil || !strings.Contains(err.Error(), "transient") {
-		t.Fatalf("buildDeck error = %v, want mention of the offending SimulationType %q", err, "transient")
+	if err == nil || !strings.Contains(err.Error(), "unknown-mode") {
+		t.Fatalf("buildDeck error = %v, want mention of the offending SimulationType %q", err, "unknown-mode")
 	}
 }
 
