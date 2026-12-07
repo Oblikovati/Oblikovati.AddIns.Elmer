@@ -322,8 +322,23 @@ func (e *Engine) handleBrowserNodeEvent(ev wire.BrowserNodeEvent) {
 		e.asyncSyncUI("result_field")
 		return
 	}
+	if ev.Gesture == "visibility" {
+		e.handleBrowserVisibilityGesture(ev.Node)
+		return
+	}
 	if ev.Gesture == "menu" {
 		e.handleBrowserMenuGesture(ev.Node, ev.MenuItem)
+	}
+}
+
+func (e *Engine) handleBrowserVisibilityGesture(nodeID string) {
+	switch {
+	case strings.HasPrefix(nodeID, "eq:"):
+		e.toggleEquationFromBrowser(strings.TrimPrefix(nodeID, "eq:"))
+	case strings.HasPrefix(nodeID, "bc:") && nodeID != "bc:supports" && nodeID != "bc:loads":
+		e.toggleBoundarySuppressed(strings.TrimPrefix(nodeID, "bc:"))
+	default:
+		e.toggleNodeVisibility(nodeID)
 	}
 }
 

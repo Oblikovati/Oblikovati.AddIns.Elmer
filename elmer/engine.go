@@ -53,6 +53,8 @@ type Engine struct {
 	monitorLines  []wire.LogLineSpec
 	monitorProg   float64
 	monitorLabel  string
+	docStates     map[string]*docStudyState
+	activeDocID   string
 
 	solve        func(dir string) (string, error)
 	solveTimeout time.Duration
@@ -280,6 +282,10 @@ func (e *Engine) Notify(ev []byte) {
 		e.onPanelBreadcrumbClicked(ev)
 	case wire.EventBrowserNode:
 		e.onBrowserNode(ev)
+	case wire.EventDocumentActivated:
+		e.onDocumentActivated(ev)
+	case wire.EventDocumentClosed:
+		e.onDocumentClosed(ev)
 	}
 }
 

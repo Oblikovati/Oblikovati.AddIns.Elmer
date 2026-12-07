@@ -195,14 +195,16 @@ func referenceRowsFromRefs(refs []string) []wire.PanelReferenceRow {
 	return rows
 }
 
-func materialPresetOptions() []string { return []string{"steel", "aluminium", "copper", "silicon"} }
+func materialPresetOptions() []string {
+	return []string{"steel", "aluminium", "copper", "silicon", "water", "air"}
+}
 
 func bcKindOptions() []string {
-	return []string{"fixed", "force", "pressure", "temperature", "heat_flux", "potential"}
+	return []string{"fixed", "force", "pressure", "temperature", "heat_flux", "ground", "potential"}
 }
 
 func resultFieldOptions() []string {
-	return []string{resultFieldVonMises, resultFieldDisplacement, resultFieldTemperature, resultFieldPotential}
+	return []string{resultFieldVonMises, resultFieldDisplacement, resultFieldTemperature, resultFieldPotential, resultFieldElectricField}
 }
 
 func defaultBCKindFromLoad(loadType string) string {
@@ -218,8 +220,13 @@ func bcVisibilityPatches(snap engineUISnapshot) []wire.PanelControlSpec {
 	s := snap.settings
 	patches := bcMagnitudeControls(snap.activeBCKind, s.Load, snap.validation)
 	patches = append(patches,
+		unitValueEditor("young", "Young's modulus", formatNum(s.Material.YoungGPa), "GPa", true, snap.validation["young"]),
+		unitValueEditor("poisson", "Poisson's ratio", formatNum(s.Material.Poisson), "", true, snap.validation["poisson"]),
+		unitValueEditor("density", "Density", formatNum(s.Material.DensityGCm3), "g/cm³", true, snap.validation["density"]),
 		unitValueEditor("conductivity", "Thermal conductivity", formatNum(s.Material.ConductivityWMK), "W/(m·K)", s.HeatEnabled, snap.validation["conductivity"]),
 		unitValueEditor("permittivity", "Relative permittivity", formatNum(s.Material.RelPermittivity), "", s.ElectrostaticsEnabled, snap.validation["permittivity"]),
+		unitValueEditor("mesh_size", "Max element size", formatNum(s.Mesh.MaxSizeMM), "mm", true, snap.validation["mesh_size"]),
+		client.PanelDropdown("result_field", "Result field", resultFieldOptions(), snap.resultField),
 	)
 	return patches
 }

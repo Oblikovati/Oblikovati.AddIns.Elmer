@@ -54,9 +54,17 @@ func (e *Engine) rerenderCachedField() {
 	if mesh == nil || res == nil {
 		return
 	}
-	if out, err := e.renderResult(mesh, res, field); err == nil {
-		e.recordSolveSuccess(out)
+	out, err := e.renderResult(mesh, res, field)
+	if err != nil {
+		e.reportStatus("Elmer: " + err.Error())
+		return
 	}
+	// Preserve e.resultState (do NOT flip BrowserStatusStale back to BrowserStatusValid).
+	e.mu.Lock()
+	cp := out
+	e.lastResult = &cp
+	e.mu.Unlock()
+	e.refreshPostSolveSurfaces(out)
 }
 
 // AddBoundaryFromPanel creates an explicit face-scoped BoundaryObject from the Study Panel's
@@ -151,20 +159,16 @@ func kindTitle(kind string) string {
 //	err := eng.ResetStudy()
 func (e *Engine) ResetStudy() error {
 	e.mu.Lock()
-	e.analysis = femmodel.NewDefaultAnalysis()
-	e.resultField = resultFieldVonMises
-	e.activeBCKind = "force"
-	e.draftFaceRefs = nil
-	e.lastResult = nil
-	e.lastMesh = nil
-	e.lastVTU = nil
-	e.resultState = types.BrowserStatusNone
-	e.validationMsg = make(map[string]string)
+	if e.running {
+		e.mu.Unlock()
+		return fmt.Errorf("elmer: cannot reset study while solver is running")
+	}
+	e.resetActiveStateLocked()
 	e.mu.Unlock()
 	if e.host == nil {
 		return nil
 	}
-	_, _ = e.api.Graphics().DeleteLegend(ResultLegendID)
+	e.clearAllOverlays()
 	_, _ = e.ShowTree()
 	_, err := e.ShowPanel()
 	return err
@@ -273,6 +277,9 @@ func (e *Engine) applyOverlayVisibility(nodeID string, supVis, loadVis, resVis b
 		_ = e.api.Graphics().SetVisible(loadsClientID, loadVis)
 	case "results":
 		_ = e.api.Graphics().SetVisible(resultClientID, resVis)
+		if !resVis {
+			_, _ = e.api.Graphics().DeleteLegend(ResultLegendID)
+		}
 	}
 	_, _ = e.ShowTree()
 }
