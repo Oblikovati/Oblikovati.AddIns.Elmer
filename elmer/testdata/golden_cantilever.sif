@@ -40,7 +40,7 @@ End
 Solver 1
   Calculate Stresses = Logical True
   Equation = String "Stress Solver"
-  Linear System Abort Not Converged = Logical False
+  Linear System Abort Not Converged = Logical True
   Linear System Convergence Tolerance = Real 1e-08
   Linear System Iterative Method = String "BiCGStab"
   Linear System Max Iterations = Integer 500

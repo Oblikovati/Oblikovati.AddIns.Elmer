@@ -4,20 +4,13 @@ package elmer
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 
 	"oblikovati.org/api/wire"
 )
 
-// Cloned + trimmed from Oblikovati.AddIns.CalculiX's ccx/multibody.go (package ccx ->
-// elmer only): M1's single femmodel.MaterialObject applies uniformly to every body (see
-// femmodel.MaterialObject's doc comment, "applied to the whole body"), so — unlike ccx's
-// per-body host-material resolution — meshSolidBodies here needs no per-body material
-// lookup, only the mesh + merge.
-
-// solidBodies returns the active part's solid bodies — the ones a study meshes. Non-solid
-// bodies (surfaces, wires) are skipped.
 func (e *Engine) solidBodies() ([]wire.BodyInfo, error) {
 	list, err := e.api.Body().List()
 	if err != nil {
@@ -35,21 +28,15 @@ func (e *Engine) solidBodies() ([]wire.BodyInfo, error) {
 	return solids, nil
 }
 
-// meshSolidBodies meshes each solid body separately (its own gmsh run in its own workdir)
-// and merges the results into one tet mesh whose elements are tagged with their source
-// body, so a multi-body part is analysed as one model with per-body element sets. Bodies
-// are meshed independently, so coincident interfaces between bonded bodies are NOT node-
-// conformal (a documented limitation, mirroring ccx's own).
 func (e *Engine) meshSolidBodies(s StudySettings, solids []wire.BodyInfo, dir string) (*TetMesh, error) {
-	mesherFn := e.mesher
-	if mesherFn == nil {
-		mesherFn = defaultVolumeMesher
-	}
-	vm, err := mesherFn()
+	vm, err := e.volumeMesher()
 	if err != nil {
 		return nil, err
 	}
 	opts := meshOptionsFrom(s)
+	if stepMesh, ok := e.tryMeshViaSTEP(vm, opts, len(solids) > 1, dir); ok {
+		return stepMesh, nil
+	}
 	meshes := make([]*TetMesh, 0, len(solids))
 	for i, b := range solids {
 		m, err := e.meshOneBody(vm, opts, b, filepath.Join(dir, fmt.Sprintf("body%d", i)))
@@ -58,10 +45,31 @@ func (e *Engine) meshSolidBodies(s StudySettings, solids []wire.BodyInfo, dir st
 		}
 		meshes = append(meshes, m)
 	}
-	return mergeTetMeshes(meshes), nil
+	merged := mergeTetMeshes(meshes)
+	if len(solids) > 1 {
+		weldConformalInterfaces(merged)
+	}
+	return merged, nil
 }
 
-// meshOneBody pulls one solid body's surface and volume-meshes it in its own workdir.
+func (e *Engine) volumeMesher() (VolumeMesher, error) {
+	e.mu.Lock()
+	mesherFn := e.mesher
+	timeout := e.meshTimeout
+	e.mu.Unlock()
+	if mesherFn == nil {
+		mesherFn = defaultVolumeMesher
+	}
+	vm, err := mesherFn()
+	if err != nil {
+		return nil, err
+	}
+	if gm, ok := vm.(GmshMesher); ok {
+		return gm.WithContext(e.engineContext(), timeout), nil
+	}
+	return vm, nil
+}
+
 func (e *Engine) meshOneBody(vm VolumeMesher, opts MeshOptions, b wire.BodyInfo, bodyDir string) (*TetMesh, error) {
 	surface, err := e.pullSurface(b.Index)
 	if err != nil {
@@ -78,9 +86,7 @@ func (e *Engine) meshOneBody(vm VolumeMesher, opts MeshOptions, b wire.BodyInfo,
 }
 
 // mergeTetMeshes offsets each body mesh's node ids, element ids, and gmsh surface tags so
-// the merged mesh has one global numbering, tagging every element with its source body
-// index. Offsetting the surface tags per body keeps each body's face groups distinct, so
-// the face->FaceKey binding never matches a facet on the wrong body.
+// the merged mesh has one global numbering, tagging every element with its source body.
 func mergeTetMeshes(meshes []*TetMesh) *TetMesh {
 	merged := &TetMesh{}
 	var nodeOff, elemOff, faceOff int
@@ -93,9 +99,6 @@ func mergeTetMeshes(meshes []*TetMesh) *TetMesh {
 	return merged
 }
 
-// mergeOneBody appends one body mesh's nodes/elements/surface facets into merged at the
-// given offsets, tagging every element with body, and returns that body's own max node/
-// element/face id (for the caller to accumulate the next body's offsets from).
 func mergeOneBody(merged, m *TetMesh, body, nodeOff, elemOff, faceOff int) (maxNode, maxElem, maxFace int) {
 	for _, n := range m.Nodes {
 		merged.Nodes = append(merged.Nodes, Node{ID: n.ID + nodeOff, X: n.X, Y: n.Y, Z: n.Z})
@@ -116,8 +119,77 @@ func mergeOneBody(merged, m *TetMesh, body, nodeOff, elemOff, faceOff int) (maxN
 	return maxNode, maxElem, maxFace
 }
 
-// offsetIDs returns a copy of ids with off added to each (re-basing a body's local node
-// numbering into the merged mesh's global numbering).
+// weldConformalInterfaces merges coincident nodes across distinct bodies within a
+// bbox-relative tolerance so touching multi-body meshes share interface DOFs conformally
+// for structural, thermal, and electromagnetic field transfer.
+func weldConformalInterfaces(m *TetMesh) int {
+	if len(m.Nodes) == 0 {
+		return 0
+	}
+	eps := math.Max(bboxDiagonal(m.Nodes)*weldEpsilonFraction, 1e-9)
+	remap, kept, mergedCount := buildNodeWeldMap(m.Nodes, eps)
+	if mergedCount == 0 {
+		return 0
+	}
+	m.Nodes = kept
+	applyNodeRemap(m, remap)
+	return mergedCount
+}
+
+func buildNodeWeldMap(nodes []Node, eps float64) (map[int]int, []Node, int) {
+	eps2 := eps * eps
+	buckets := make(map[[3]int64][]int, len(nodes))
+	remap := make(map[int]int, len(nodes))
+	kept := make([]Node, 0, len(nodes))
+	merged := 0
+	for _, n := range nodes {
+		p := [3]float64{n.X, n.Y, n.Z}
+		cell := floorCell(p, eps)
+		if canonical, ok := findCanonicalNode(p, cell, eps2, buckets, kept); ok {
+			remap[n.ID] = canonical
+			merged++
+			continue
+		}
+		remap[n.ID] = n.ID
+		buckets[cell] = append(buckets[cell], len(kept))
+		kept = append(kept, n)
+	}
+	return remap, kept, merged
+}
+
+func findCanonicalNode(p [3]float64, cell [3]int64, eps2 float64, buckets map[[3]int64][]int, kept []Node) (int, bool) {
+	for dx := int64(-1); dx <= 1; dx++ {
+		for dy := int64(-1); dy <= 1; dy++ {
+			for dz := int64(-1); dz <= 1; dz++ {
+				k := [3]int64{cell[0] + dx, cell[1] + dy, cell[2] + dz}
+				for _, idx := range buckets[k] {
+					kn := kept[idx]
+					if distSq([3]float64{kn.X, kn.Y, kn.Z}, p) <= eps2 {
+						return kn.ID, true
+					}
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+func applyNodeRemap(m *TetMesh, remap map[int]int) {
+	for i := range m.Elements {
+		for j, id := range m.Elements[i].Nodes {
+			m.Elements[i].Nodes[j] = remap[id]
+		}
+	}
+	for i := range m.Surface {
+		for j, id := range m.Surface[i].Nodes {
+			m.Surface[i].Nodes[j] = remap[id]
+		}
+		for j, id := range m.Surface[i].Corners {
+			m.Surface[i].Corners[j] = remap[id]
+		}
+	}
+}
+
 func offsetIDs(ids []int, off int) []int {
 	out := make([]int, len(ids))
 	for i, id := range ids {

@@ -38,13 +38,13 @@ func (e *Engine) asyncSyncUI(controlID string) {
 	if e.host == nil {
 		return
 	}
-	go func() {
+	e.goRun(func() {
 		_ = e.SyncConditionalControls()
 		_, _ = e.ShowTree()
 		if controlID == "result_field" {
 			e.rerenderCachedField()
 		}
-	}()
+	})
 }
 
 func (e *Engine) rerenderCachedField() {
@@ -258,7 +258,7 @@ func (e *Engine) toggleNodeVisibility(nodeID string) {
 	supVis, loadVis, resVis = e.supportsVis, e.loadsVis, e.resultsVis
 	e.mu.Unlock()
 	if e.host != nil {
-		go e.applyOverlayVisibility(nodeID, supVis, loadVis, resVis)
+		e.goRun(func() { e.applyOverlayVisibility(nodeID, supVis, loadVis, resVis) })
 	}
 }
 

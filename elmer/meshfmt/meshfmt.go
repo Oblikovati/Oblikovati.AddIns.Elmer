@@ -38,14 +38,15 @@ type Tet struct {
 	Nodes []int
 }
 
-// BoundaryFace is one boundary element: a triangular face (3 nodes, type 303) or its quadratic
-// counterpart (6 nodes, type 306). Boundary is the Elmer boundary-condition target id; Parent is
-// the 1-based id of the parent element (a Tet) that owns the face. Elmer's on-disk format
-// reserves a second parent slot for internal (shared) boundaries between two bodies; meshfmt
-// only ever writes external faces, so that slot is always emitted as 0.
+// BoundaryFace is one boundary element: a triangular face (3 nodes, type 303), its
+// quadratic counterpart (6 nodes, type 306), or a 2D boundary edge (2 nodes type 202 /
+// 3 nodes type 203). Boundary is the Elmer boundary-condition target id; Parent is the
+// 1-based id of the primary parent element; Parent2 is the optional second parent id for
+// internal body-body interfaces (0 for external boundaries).
 type BoundaryFace struct {
 	Boundary int
 	Parent   int
+	Parent2  int
 	Nodes    []int
 }
 
@@ -165,14 +166,13 @@ func formatBoundary(faces []BoundaryFace) ([]string, []typeCount, error) {
 			return nil, nil, err
 		}
 		counts[code]++
-		lines[i] = formatBoundaryLine(i+1, f.Boundary, f.Parent, code, f.Nodes)
+		lines[i] = formatBoundaryLine(i+1, f.Boundary, f.Parent, f.Parent2, code, f.Nodes)
 	}
 	return lines, sortedTypeCounts(counts), nil
 }
 
-// tetTypeCode derives the Elmer element-type code from a tet's node count (4 -> 504 linear, 10 ->
-// 510 quadratic), erroring with the offending 1-based element index and node count for any other
-// count.
+// tetTypeCode derives the Elmer element-type code from a tet's node count (4 -> 504 linear,
+// 10 -> 510 quadratic), erroring with the offending 1-based element index and node count.
 func tetTypeCode(nodeCount, index int) (int, error) {
 	switch nodeCount {
 	case 4:
@@ -184,17 +184,19 @@ func tetTypeCode(nodeCount, index int) (int, error) {
 	}
 }
 
-// faceTypeCode derives the Elmer element-type code from a boundary face's node count (3 -> 303
-// linear, 6 -> 306 quadratic), erroring with the offending 1-based element index and node count
-// for any other count.
+// faceTypeCode derives the Elmer boundary element-type code from node count:
+// 2 -> 202 (2D linear edge), 3 -> 303 (3D linear tri; pass 203 explicitly via BoundaryFace
+// if needed, or 3-node boundary in 3D), 6 -> 306 (3D quadratic tri).
 func faceTypeCode(nodeCount, index int) (int, error) {
 	switch nodeCount {
+	case 2:
+		return 202, nil
 	case 3:
 		return 303, nil
 	case 6:
 		return 306, nil
 	default:
-		return 0, fmt.Errorf("meshfmt: boundary face %d has %d node(s), want 3 (linear) or 6 (quadratic)", index+1, nodeCount)
+		return 0, fmt.Errorf("meshfmt: boundary face %d has %d node(s), want 2 (edge) or 3/6 (triangle)", index+1, nodeCount)
 	}
 }
 
@@ -219,10 +221,9 @@ func formatIndexedLine(id, body, code int, nodes []int) string {
 	return joinInts(fields) + "\n"
 }
 
-// formatBoundaryLine renders a mesh.boundary line: "id boundary parent 0 type node..." — the
-// literal 0 is the unused second-parent slot (see BoundaryFace's doc comment).
-func formatBoundaryLine(id, boundary, parent, code int, nodes []int) string {
-	fields := append([]int{id, boundary, parent, 0, code}, nodes...)
+// formatBoundaryLine renders a mesh.boundary line: "id boundary parent1 parent2 type node...".
+func formatBoundaryLine(id, boundary, parent, parent2, code int, nodes []int) string {
+	fields := append([]int{id, boundary, parent, parent2, code}, nodes...)
 	return joinInts(fields) + "\n"
 }
 

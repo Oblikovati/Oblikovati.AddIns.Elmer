@@ -51,12 +51,19 @@ func (e *Engine) runStudy() (StudyResult, error) {
 		return StudyResult{}, fmt.Errorf("elmer: create study scratch dir: %w", err)
 	}
 	e.setScratchDir(dir)
+	return e.executeStudyInDir(dir, s, faces, explicit)
+}
+
+func (e *Engine) executeStudyInDir(dir string, s StudySettings, faces []string, explicit []femmodel.BoundaryObject) (StudyResult, error) {
+	keepScratch := os.Getenv("OBK_ELMER_KEEP_SCRATCH") == "1"
+	if !keepScratch {
+		defer func() { _ = os.RemoveAll(dir) }()
+	}
 	result, err := e.runStudyIn(dir, s, faces, explicit)
-	if err != nil {
+	if err != nil && keepScratch {
 		return StudyResult{}, fmt.Errorf("%w (scratch dir kept for inspection: %s)", err, dir)
 	}
-	_ = os.RemoveAll(dir)
-	return result, nil
+	return result, err
 }
 
 func (e *Engine) studyBoundaryInputs() ([]string, []femmodel.BoundaryObject, error) {
@@ -212,8 +219,7 @@ func applyExplicitBCToResolved(r *resolvedConstraints, load *femmodel.LoadDefaul
 }
 
 func (e *Engine) solveAndRead(dir string) (*vtu.Result, error) {
-	stdout, err := e.solve(dir)
-	e.appendMonitorLines(false, parseSolverLogLines(stdout)...)
+	stdout, err := e.runSolverInDir(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -232,6 +238,23 @@ func (e *Engine) solveAndRead(dir string) (*vtu.Result, error) {
 		return nil, fmt.Errorf("elmer: study diverged: %w", err)
 	}
 	return res, nil
+}
+
+func (e *Engine) runSolverInDir(dir string) (string, error) {
+	e.mu.Lock()
+	customSolve := e.solve
+	timeout := e.solveTimeout
+	e.mu.Unlock()
+	if customSolve != nil {
+		stdout, err := customSolve(dir)
+		e.appendMonitorLines(false, parseSolverLogLines(stdout)...)
+		return stdout, err
+	}
+	return runElmerSolverContext(e.engineContext(), dir, timeout, func(line string) {
+		if spec, ok := solverLineSpec(line); ok {
+			e.appendMonitorLines(false, spec)
+		}
+	})
 }
 
 func (e *Engine) renderStudy(mesh *TetMesh, groups *FaceGroups, faces []string, load femmodel.LoadDefaults, res *vtu.Result) (StudyResult, error) {

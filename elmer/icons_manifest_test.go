@@ -29,8 +29,8 @@ func TestManifestConformsToV0168WorkbenchContract(t *testing.T) {
 	if m.UITier != types.UITierWorkbench || !m.UITier.Valid() {
 		t.Errorf("manifest.uiTier = %q, want %q", m.UITier, types.UITierWorkbench)
 	}
-	if m.APICompat != "0.168" {
-		t.Errorf("manifest.apiCompat = %q, want 0.168", m.APICompat)
+	if m.APICompat != "0.169" {
+		t.Errorf("manifest.apiCompat = %q, want 0.169", m.APICompat)
 	}
 	if m.IconSVG != "icon.svg" {
 		t.Errorf("manifest.iconSvg = %q, want icon.svg", m.IconSVG)

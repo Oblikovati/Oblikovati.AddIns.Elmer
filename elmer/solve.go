@@ -3,43 +3,41 @@
 package elmer
 
 import (
+	"bufio"
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
+	"time"
 )
 
-// solve.go is NEW for this add-in (no ccx equivalent — CalculiX's ccx/solve.go runs ccx
-// itself, but its binary-resolution shape and the "trust the log over the exit code"
-// idiom, mirrored here from ccx/errcheck.go, are the pattern this file follows).
+const (
+	elmerDefaultPath     = "../vendor-src/elmer/install/bin/ElmerSolver"
+	startInfoName        = "ELMERSOLVER_STARTINFO"
+	deckName             = "case.sif"
+	defaultSolverTimeout = 10 * time.Minute
+)
 
-// elmerDefaultPath is the vendored ElmerSolver binary, relative to this package
-// directory (elmer/) — see gmshDefaultPath in gmshrun.go for the same convention.
-const elmerDefaultPath = "../vendor-src/elmer/install/bin/ElmerSolver"
-
-// startInfoName is the fixed filename ElmerSolver reads on startup to find its SIF deck.
-const startInfoName = "ELMERSOLVER_STARTINFO"
-
-// deckName is the fixed SIF deck filename this add-in always writes (Task 11's sif
-// writer), so ELMERSOLVER_STARTINFO's content never varies.
-const deckName = "case.sif"
-
-// resolveElmerBin resolves the ElmerSolver binary: $OBK_ELMER_BIN -> the vendored install
-// tree -> the first "ElmerSolver" on $PATH.
 func resolveElmerBin() (string, error) {
 	return resolveBinary("OBK_ELMER_BIN", elmerDefaultPath, "ElmerSolver")
 }
 
-// runElmerSolver writes ELMERSOLVER_STARTINFO into dir and runs the resolved ElmerSolver
-// binary with cwd=dir, returning its combined stdout+stderr. The binary is rpath'd into
-// its own install tree (vendor-src/elmer/install/lib/elmersolver) — it must run from
-// there, never be copied elsewhere (vendor-src/elmer/NOTICE.md), which is exactly what
-// running it in place via exec.Command achieves. The returned output is handed to
-// checkSolverOutput regardless of err: ElmerSolver's exit code alone is not a reliable
-// failure signal (see checkSolverOutput's doc comment), so the caller inspects both.
+// runElmerSolver writes ELMERSOLVER_STARTINFO into dir and executes ElmerSolver with the
+// default timeout, returning combined stdout+stderr.
 func runElmerSolver(dir string) (string, error) {
+	return runElmerSolverContext(context.Background(), dir, defaultSolverTimeout, nil)
+}
+
+// runElmerSolverContext runs ElmerSolver under ctx/timeout, optionally streaming each
+// output line to onLine as it arrives.
+func runElmerSolverContext(ctx context.Context, dir string, timeout time.Duration, onLine func(string)) (string, error) {
 	bin, err := resolveElmerBin()
 	if err != nil {
 		return "", err
@@ -47,17 +45,70 @@ func runElmerSolver(dir string) (string, error) {
 	if err := writeStartInfo(dir); err != nil {
 		return "", err
 	}
-	cmd := exec.Command(bin)
-	cmd.Dir = dir
-	cmd.Env = solverEnv()
-	out, err := cmd.CombinedOutput()
-	return string(out), launchError(err)
+	runCtx, cancel := withOptionalTimeout(ctx, timeout)
+	defer cancel()
+	return execElmerCmd(runCtx, bin, dir, onLine)
 }
 
-// launchError filters exec.CombinedOutput's error down to failures that mean the solver
-// never ran at all (binary missing, not executable, ...). A non-zero exit code
-// (*exec.ExitError) is NOT surfaced here — checkSolverOutput judges success from the
-// captured stdout instead, because ElmerSolver's own exit-code convention is unreliable.
+func execElmerCmd(ctx context.Context, bin, dir string, onLine func(string)) (string, error) {
+	cmd := exec.CommandContext(ctx, bin)
+	cmd.Dir = dir
+	cmd.Env = solverEnvForBin(bin)
+	if onLine == nil {
+		out, err := cmd.CombinedOutput()
+		return string(out), classifyExecErr(ctx, err)
+	}
+	return runCommandStreaming(ctx, cmd, onLine)
+}
+
+func runCommandStreaming(ctx context.Context, cmd *exec.Cmd, onLine func(string)) (string, error) {
+	pr, pw := io.Pipe()
+	cmd.Stdout = pw
+	cmd.Stderr = pw
+	if err := cmd.Start(); err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
+		return "", fmt.Errorf("launch ElmerSolver: %w", err)
+	}
+	var buf bytes.Buffer
+	done := make(chan struct{})
+	go scanStreamLines(pr, &buf, onLine, done)
+	waitErr := cmd.Wait()
+	_ = pw.Close()
+	<-done
+	_ = pr.Close()
+	return buf.String(), classifyExecErr(ctx, waitErr)
+}
+
+func scanStreamLines(r io.Reader, buf *bytes.Buffer, onLine func(string), done chan struct{}) {
+	defer close(done)
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := sc.Text()
+		buf.WriteString(line)
+		buf.WriteByte('\n')
+		onLine(line)
+	}
+}
+
+func withOptionalTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if timeout > 0 {
+		return context.WithTimeout(ctx, timeout)
+	}
+	return ctx, func() {}
+}
+
+func classifyExecErr(ctx context.Context, err error) error {
+	if ctx != nil && ctx.Err() != nil {
+		return fmt.Errorf("ElmerSolver cancelled or timed out: %w", ctx.Err())
+	}
+	return launchError(err)
+}
+
 func launchError(err error) error {
 	if err == nil {
 		return nil
@@ -69,8 +120,6 @@ func launchError(err error) error {
 	return fmt.Errorf("launch ElmerSolver: %w", err)
 }
 
-// writeStartInfo writes ELMERSOLVER_STARTINFO into dir: a single line naming the SIF
-// deck ElmerSolver should load.
 func writeStartInfo(dir string) error {
 	path := filepath.Join(dir, startInfoName)
 	if err := os.WriteFile(path, []byte(deckName+"\n"), 0o644); err != nil {
@@ -79,33 +128,58 @@ func writeStartInfo(dir string) error {
 	return nil
 }
 
-// solverEnv returns the subprocess environment for ElmerSolver: the current environment
-// plus ELMER_HOME when OBK_ELMER_HOME is set. ElmerSolver looks up its shared
-// solver-library search path from ELMER_HOME; the vendored build's baked-in default may
-// not match wherever this repo was checked out, so a caller that knows the real
-// vendor-src/elmer/install location can override it.
-func solverEnv() []string {
+// solverEnvForBin builds a deduplicated subprocess environment for ElmerSolver: it honors
+// OBK_ELMER_HOME first, otherwise auto-derives ELMER_HOME from a relocated install prefix
+// when <prefix>/share/elmersolver/lib/elements.def exists, and ensures OMP_NUM_THREADS is set.
+func solverEnvForBin(bin string) []string {
 	env := os.Environ()
-	if home := os.Getenv("OBK_ELMER_HOME"); home != "" {
-		env = append(env, "ELMER_HOME="+home)
+	if home := resolveElmerHome(bin); home != "" {
+		env = setEnvVar(env, "ELMER_HOME", home)
+	}
+	if os.Getenv("OMP_NUM_THREADS") == "" {
+		env = setEnvVar(env, "OMP_NUM_THREADS", strconv.Itoa(max(1, runtime.NumCPU())))
 	}
 	return env
 }
 
-// checkSolverOutput inspects the solver's combined stdout for the failure signatures its
-// exit code alone doesn't reliably surface (ElmerSolver's own error handling routinely
-// keeps running, and exits 0, after printing an ERROR:: line): an "ERROR::" line, a
-// missing "ALL DONE" completion marker, or no case*.vtu result file in dir.
-// ResultOutputSolver writes its VTU into the "Mesh DB" directory; this add-in's decks set
-// Mesh DB "." "." so results land in dir itself — do NOT copy the vendored smoke test's
-// "mesh" subdirectory glob (vendor-src/elmer/test/mesh/case_t0001.vtu uses a different
-// Mesh DB layout).
+func resolveElmerHome(bin string) string {
+	if home := os.Getenv("OBK_ELMER_HOME"); home != "" {
+		return home
+	}
+	if bin == "" {
+		return ""
+	}
+	prefix := filepath.Dir(filepath.Dir(bin))
+	marker := filepath.Join(prefix, "share", "elmersolver", "lib", "elements.def")
+	if _, err := os.Stat(marker); err == nil {
+		return prefix
+	}
+	return ""
+}
+
+func setEnvVar(env []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, prefix+value)
+}
+
+// checkSolverOutput inspects ElmerSolver stdout for errors, convergence failure,
+// missing completion marker, or missing VTU output.
 func checkSolverOutput(stdout, dir string) error {
 	if err := checkForErrorLines(stdout); err != nil {
 		return err
 	}
+	if err := checkConvergenceLines(stdout); err != nil {
+		return err
+	}
 	if !strings.Contains(stdout, "ALL DONE") {
-		return fmt.Errorf("ElmerSolver did not report ALL DONE; output:\n%s", firstLines(stdout, 3))
+		return fmt.Errorf("ElmerSolver did not report ALL DONE; tail:\n%s", lastLines(stdout, 5))
 	}
 	matches, err := filepath.Glob(filepath.Join(dir, "case*.vtu"))
 	if err != nil {
@@ -117,12 +191,10 @@ func checkSolverOutput(stdout, dir string) error {
 	return nil
 }
 
-// checkForErrorLines returns an error quoting the first three lines starting at the
-// first "ERROR::" line in stdout, or nil if none is present.
 func checkForErrorLines(stdout string) error {
 	lines := strings.Split(stdout, "\n")
 	for i, line := range lines {
-		if strings.Contains(line, "ERROR::") {
+		if isSolverErrorLine(line) {
 			end := min(i+3, len(lines))
 			return fmt.Errorf("ElmerSolver reported an error:\n%s", strings.Join(lines[i:end], "\n"))
 		}
@@ -130,11 +202,26 @@ func checkForErrorLines(stdout string) error {
 	return nil
 }
 
-// firstLines returns the first n lines of s, joined back with newlines.
-func firstLines(s string, n int) string {
-	lines := strings.SplitN(s, "\n", n+1)
-	if len(lines) > n {
-		lines = lines[:n]
+func isSolverErrorLine(line string) bool {
+	return strings.Contains(line, "ERROR::") ||
+		strings.Contains(line, "ASSERTION ERROR") ||
+		strings.Contains(line, "Load: FATAL:")
+}
+
+func checkConvergenceLines(stdout string) error {
+	for _, line := range strings.Split(stdout, "\n") {
+		lower := strings.ToLower(line)
+		if strings.Contains(lower, "did not converge") {
+			return fmt.Errorf("ElmerSolver linear/nonlinear iteration failed to converge: %s", strings.TrimSpace(line))
+		}
 	}
-	return strings.Join(lines, "\n")
+	return nil
+}
+
+func lastLines(s string, n int) string {
+	raw := strings.Split(strings.TrimRight(s, "\r\n"), "\n")
+	if len(raw) > n {
+		raw = raw[len(raw)-n:]
+	}
+	return strings.Join(raw, "\n")
 }
