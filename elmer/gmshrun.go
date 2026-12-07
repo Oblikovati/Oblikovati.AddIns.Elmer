@@ -3,23 +3,21 @@
 package elmer
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"time"
 )
 
-// Cloned + merged from Oblikovati.AddIns.CalculiX's ccx/volumemesh.go (the GmshMesher
-// driver) and ccx/solve.go (runGmsh + writeFile), package ccx -> elmer only. Binary
-// resolution is NOT a straight clone: the brief's load-bearing note asks for
-// OBK_GMSH_BIN -> vendored vendor-src/gmsh/build/gmsh -> LookPath("gmsh"), a third tier
-// ccx's findSolverBinaries doesn't have (see resolveBinary in binresolve.go).
-
-// gmshDefaultPath is the vendored gmsh binary, relative to this package directory
-// (elmer/) — matches elmer/meshfmt/elmergrid_test.go's convention of a path relative to
-// the package under `go test` (its process cwd is the package directory).
-const gmshDefaultPath = "../vendor-src/gmsh/build/gmsh"
+const (
+	gmshDefaultPath    = "../vendor-src/gmsh/build/gmsh"
+	defaultMeshTimeout = 5 * time.Minute
+	autoSizeDivisor    = 15.0
+)
 
 // MeshOptions controls the volume mesh gmsh generates.
 type MeshOptions struct {
@@ -34,27 +32,39 @@ type VolumeMesher interface {
 
 // GmshMesher drives the vendored gmsh CLI: it writes the surface as an STL, generates a
 // .geo that wraps it in a volume, runs gmsh, and parses the resulting MSH into a TetMesh
-// (already re-numbered to the C3D10/Elmer node ordering).
+// (already re-numbered to the Elmer 504/510 node ordering).
 type GmshMesher struct {
-	bin string // path to the gmsh binary
+	bin     string
+	ctx     context.Context
+	timeout time.Duration
 }
 
 // NewGmshMesher binds a mesher to the gmsh binary path.
-func NewGmshMesher(gmshBin string) GmshMesher { return GmshMesher{bin: gmshBin} }
+//
+// Example:
+//
+//	m := elmer.NewGmshMesher("/usr/bin/gmsh")
+func NewGmshMesher(gmshBin string) GmshMesher {
+	return GmshMesher{bin: gmshBin, timeout: defaultMeshTimeout}
+}
 
-// resolveGmshBin resolves the gmsh binary: $OBK_GMSH_BIN -> the vendored build output ->
-// the first "gmsh" on $PATH.
+// WithContext returns a copy of g whose gmsh subprocess honors ctx and timeout.
+//
+// Example:
+//
+//	m := elmer.NewGmshMesher(bin).WithContext(ctx, 2*time.Minute)
+func (g GmshMesher) WithContext(ctx context.Context, timeout time.Duration) GmshMesher {
+	g.ctx = ctx
+	g.timeout = timeout
+	return g
+}
+
 func resolveGmshBin() (string, error) {
 	return resolveBinary("OBK_GMSH_BIN", gmshDefaultPath, "gmsh")
 }
 
-// autoSizeDivisor sets the default element length to bbox-diagonal / 15 when the caller
-// does not specify a mesh size — coarse enough to be fast, fine enough that a quadratic
-// tet beam resolves bending.
-const autoSizeDivisor = 15.0
-
 // Mesh writes part.stl + part.geo into workdir, runs gmsh, and returns the parsed tet
-// mesh. The surface must be watertight; gmsh reports an error otherwise (surfaced here).
+// mesh. The surface must be watertight; gmsh reports an error otherwise.
 func (g GmshMesher) Mesh(surface *SurfaceMesh, opts MeshOptions, workdir string) (*TetMesh, error) {
 	if len(surface.Tris) == 0 {
 		return nil, fmt.Errorf("volume mesh: empty surface")
@@ -69,35 +79,34 @@ func (g GmshMesher) Mesh(surface *SurfaceMesh, opts MeshOptions, workdir string)
 		return nil, err
 	}
 	mshPath := filepath.Join(workdir, "part.msh")
-	if err := runGmsh(g.bin, geoPath, mshPath); err != nil {
+	if err := runGmshContext(g.ctx, g.timeout, g.bin, geoPath, mshPath); err != nil {
 		return nil, err
 	}
 	return readMSHFile(mshPath)
 }
 
-// writeGeo emits the gmsh script that loads the STL surface, reclassifies it into smooth
-// B-rep-like faces (split at 40° feature edges) so the surface can be REMESHED to the
-// requested size — a raw Merge keeps the coarse host tessellation and refuses to refine
-// — wraps all resulting faces in one volume, and sets the meshing controls. The
-// reclassification also separates the surface into per-face groups (one elementary
-// surface tag each), which mshparse records for FaceKey binding.
 func writeGeo(f *os.File, stlName string, size float64, order int) error {
+	threads := max(1, runtime.NumCPU())
+	hoOpt := ""
+	if order >= 2 {
+		hoOpt = "Mesh.HighOrderOptimize = 2;\n"
+	}
 	_, err := fmt.Fprintf(f, `Merge "%s";
 ClassifySurfaces{40*Pi/180, 1, 1, Pi};
 CreateGeometry;
 Surface Loop(1) = Surface{:};
 Volume(1) = {1};
-Mesh.MeshSizeMax = %g;
+Mesh.MeshSizeMax = %.15g;
 Mesh.MeshSizeMin = 0;
 Mesh.ElementOrder = %d;
 Mesh.Algorithm3D = 1;
 Mesh.Optimize = 1;
-`, stlName, size, order)
+Mesh.OptimizeNetgen = 1;
+%sGeneral.NumThreads = %d;
+`, stlName, size, order, hoOpt, threads)
 	return err
 }
 
-// meshSize returns the requested element length, or an auto size derived from the
-// surface bounding-box diagonal when none was given.
 func meshSize(requested float64, surface *SurfaceMesh) float64 {
 	if requested > 0 {
 		return requested
@@ -105,7 +114,6 @@ func meshSize(requested float64, surface *SurfaceMesh) float64 {
 	return surfaceDiagonal(surface) / autoSizeDivisor
 }
 
-// surfaceDiagonal returns the length of the surface's bounding-box diagonal.
 func surfaceDiagonal(surface *SurfaceMesh) float64 {
 	if len(surface.Verts) == 0 {
 		return 1
@@ -117,10 +125,10 @@ func surfaceDiagonal(surface *SurfaceMesh) float64 {
 			hi[k] = math.Max(hi[k], v[k])
 		}
 	}
-	return math.Sqrt((hi[0]-lo[0])*(hi[0]-lo[0]) + (hi[1]-lo[1])*(hi[1]-lo[1]) + (hi[2]-lo[2])*(hi[2]-lo[2]))
+	dx, dy, dz := hi[0]-lo[0], hi[1]-lo[1], hi[2]-lo[2]
+	return math.Sqrt(dx*dx + dy*dy + dz*dz)
 }
 
-// readMSHFile opens and parses a gmsh MSH file into a TetMesh.
 func readMSHFile(path string) (*TetMesh, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -130,17 +138,19 @@ func readMSHFile(path string) (*TetMesh, error) {
 	return parseMSH(f)
 }
 
-// runGmsh runs the mesher on geoPath, writing the MSH 2.2 mesh to outPath. -3 generates
-// the 3D (volume) mesh; -format msh2 is the parser's input.
-func runGmsh(gmsh, geoPath, outPath string) error {
-	cmd := exec.Command(gmsh, geoPath, "-3", "-format", "msh2", "-o", outPath)
+func runGmshContext(ctx context.Context, timeout time.Duration, gmsh, geoPath, outPath string) error {
+	runCtx, cancel := withOptionalTimeout(ctx, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, gmsh, geoPath, "-3", "-format", "msh2", "-o", outPath)
 	if out, err := cmd.CombinedOutput(); err != nil {
+		if runCtx.Err() != nil {
+			return fmt.Errorf("gmsh mesh %s cancelled or timed out: %w", geoPath, runCtx.Err())
+		}
 		return fmt.Errorf("gmsh mesh %s: %w: %s", geoPath, err, out)
 	}
 	return nil
 }
 
-// writeFile creates path and hands the open file to write, ensuring it is closed.
 func writeFile(path string, write func(*os.File) error) error {
 	f, err := os.Create(path)
 	if err != nil {

@@ -9,14 +9,6 @@ import (
 	"math"
 )
 
-// Cloned verbatim (package ccx -> elmer only) from Oblikovati.AddIns.CalculiX's
-// ccx/surfacemesh.go — this is where ccx actually keeps the weld logic (there is no
-// separate weld.go in ccx; the task-10 brief's guessed "elmer/weld.go" split does not
-// exist upstream, see task-10-report.md). weldEpsilonFraction is a scale-relative
-// fraction of the surface's own bounding-box diagonal, so it needs no change for the
-// cm->m rescale (that lives in hostmesh.go's modelUnitM, applied to coordinates before
-// they ever reach weldSurface).
-
 // SurfaceMesh is an indexed triangle surface: welded vertices and triangles referencing
 // them by 0-based index. This is the watertight input handed to the volume mesher.
 type SurfaceMesh struct {
@@ -24,15 +16,11 @@ type SurfaceMesh struct {
 	Tris  [][3]int
 }
 
-// weldEpsilonFraction sets the vertex-merge tolerance as a fraction of the surface's
-// bounding-box diagonal. Host tessellation emits per-face duplicate vertices at shared
-// edges; welding within this tolerance stitches them into one manifold surface.
 const weldEpsilonFraction = 1e-6
 
 // weldSurface merges coincident vertices of a raw triangle soup (flat coordinate triples
-// + flat triangle-index triples, as the host returns) into an indexed SurfaceMesh. Two
-// vertices within the bbox-relative epsilon collapse to one, so triangles that shared a
-// B-rep edge become topologically connected.
+// + flat triangle-index triples) into an indexed SurfaceMesh using 27-cell neighborhood
+// Euclidean distance matching.
 func weldSurface(coords []float64, indices []int) (*SurfaceMesh, error) {
 	if len(coords)%3 != 0 {
 		return nil, fmt.Errorf("surface coords length %d is not a multiple of 3", len(coords))
@@ -42,14 +30,17 @@ func weldSurface(coords []float64, indices []int) (*SurfaceMesh, error) {
 	}
 	eps := weldEpsilon(coords)
 	mesh := &SurfaceMesh{}
-	remap := make(map[[3]int64]int, len(coords)/3)
-	src := make([]int, len(coords)/3) // raw vertex -> welded index
-	for i := 0; i < len(coords)/3; i++ {
+	buckets := make(map[[3]int64][]int, len(coords)/3)
+	src := make([]int, len(coords)/3)
+	for i := range src {
 		v := [3]float64{coords[3*i], coords[3*i+1], coords[3*i+2]}
-		src[i] = mesh.intern(v, eps, remap)
+		src[i] = mesh.intern(v, eps, buckets)
 	}
 	for t := 0; t < len(indices)/3; t++ {
-		tri := addWeldedTri(src, indices[3*t], indices[3*t+1], indices[3*t+2])
+		tri, err := addWeldedTri(src, indices[3*t], indices[3*t+1], indices[3*t+2])
+		if err != nil {
+			return nil, err
+		}
 		if tri != nil {
 			mesh.Tris = append(mesh.Tris, *tri)
 		}
@@ -57,34 +48,59 @@ func weldSurface(coords []float64, indices []int) (*SurfaceMesh, error) {
 	return mesh, nil
 }
 
-// addWeldedTri maps a raw triangle's three indices through the weld remap, dropping any
-// triangle that collapses to a degenerate (two welded corners coincide).
-func addWeldedTri(src []int, a, b, c int) *[3]int {
+func addWeldedTri(src []int, a, b, c int) (*[3]int, error) {
+	n := len(src)
+	if a < 0 || a >= n || b < 0 || b >= n || c < 0 || c >= n {
+		return nil, fmt.Errorf("surface triangle index (%d,%d,%d) out of range [0,%d)", a, b, c, n)
+	}
 	tri := [3]int{src[a], src[b], src[c]}
 	if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
-		return nil
+		return nil, nil
 	}
-	return &tri
+	return &tri, nil
 }
 
-// intern returns the welded index of v, quantising to an epsilon grid so coincident
-// vertices share a key. A new vertex is appended on first sight.
-func (m *SurfaceMesh) intern(v [3]float64, eps float64, remap map[[3]int64]int) int {
-	key := [3]int64{
-		int64(math.Round(v[0] / eps)),
-		int64(math.Round(v[1] / eps)),
-		int64(math.Round(v[2] / eps)),
-	}
-	if idx, ok := remap[key]; ok {
+func (m *SurfaceMesh) intern(v [3]float64, eps float64, buckets map[[3]int64][]int) int {
+	cell := floorCell(v, eps)
+	eps2 := eps * eps
+	if idx, ok := m.findNearby(v, cell, eps2, buckets); ok {
 		return idx
 	}
 	idx := len(m.Verts)
 	m.Verts = append(m.Verts, v)
-	remap[key] = idx
+	buckets[cell] = append(buckets[cell], idx)
 	return idx
 }
 
-// weldEpsilon derives the merge tolerance from the coordinate bounding box.
+func (m *SurfaceMesh) findNearby(v [3]float64, cell [3]int64, eps2 float64, buckets map[[3]int64][]int) (int, bool) {
+	for dx := int64(-1); dx <= 1; dx++ {
+		for dy := int64(-1); dy <= 1; dy++ {
+			for dz := int64(-1); dz <= 1; dz++ {
+				k := [3]int64{cell[0] + dx, cell[1] + dy, cell[2] + dz}
+				for _, idx := range buckets[k] {
+					if distSq(m.Verts[idx], v) <= eps2 {
+						return idx, true
+					}
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+func floorCell(v [3]float64, eps float64) [3]int64 {
+	return [3]int64{
+		int64(math.Floor(v[0] / eps)),
+		int64(math.Floor(v[1] / eps)),
+		int64(math.Floor(v[2] / eps)),
+	}
+}
+
+func distSq(a, b [3]float64) float64 {
+	dx, dy, dz := a[0]-b[0], a[1]-b[1], a[2]-b[2]
+	return dx*dx + dy*dy + dz*dz
+}
+
 func weldEpsilon(coords []float64) float64 {
 	if len(coords) == 0 {
 		return 1e-9
@@ -98,16 +114,13 @@ func weldEpsilon(coords []float64) float64 {
 			hi[k] = math.Max(hi[k], c)
 		}
 	}
-	diag := math.Sqrt((hi[0]-lo[0])*(hi[0]-lo[0]) + (hi[1]-lo[1])*(hi[1]-lo[1]) + (hi[2]-lo[2])*(hi[2]-lo[2]))
+	diag := math.Sqrt(distSq(lo, hi))
 	if diag == 0 {
 		return 1e-9
 	}
 	return diag * weldEpsilonFraction
 }
 
-// openEdges counts the edges of the welded surface that are NOT shared by exactly two
-// triangles. A watertight manifold surface has zero such edges; any other count means the
-// surface has a hole or a non-manifold junction and cannot be filled into a solid volume.
 func (m *SurfaceMesh) openEdges() int {
 	count := make(map[[2]int]int, len(m.Tris)*3)
 	for _, t := range m.Tris {
@@ -124,7 +137,6 @@ func (m *SurfaceMesh) openEdges() int {
 	return bad
 }
 
-// edgeKey is the order-independent key for an undirected edge.
 func edgeKey(a, b int) [2]int {
 	if a < b {
 		return [2]int{a, b}
@@ -132,8 +144,6 @@ func edgeKey(a, b int) [2]int {
 	return [2]int{b, a}
 }
 
-// writeSTL writes the surface as an ASCII STL (gmsh's Merge reads this), computing a
-// facet normal per triangle. The single solid is named "part".
 func (m *SurfaceMesh) writeSTL(w io.Writer) error {
 	bw := bufio.NewWriter(w)
 	if _, err := fmt.Fprintln(bw, "solid part"); err != nil {
@@ -142,9 +152,9 @@ func (m *SurfaceMesh) writeSTL(w io.Writer) error {
 	for _, tri := range m.Tris {
 		a, b, c := m.Verts[tri[0]], m.Verts[tri[1]], m.Verts[tri[2]]
 		n := triNormal(a, b, c)
-		fmt.Fprintf(bw, " facet normal %g %g %g\n  outer loop\n", n[0], n[1], n[2])
+		fmt.Fprintf(bw, " facet normal %.15g %.15g %.15g\n  outer loop\n", n[0], n[1], n[2])
 		for _, v := range [3][3]float64{a, b, c} {
-			fmt.Fprintf(bw, "   vertex %g %g %g\n", v[0], v[1], v[2])
+			fmt.Fprintf(bw, "   vertex %.15g %.15g %.15g\n", v[0], v[1], v[2])
 		}
 		fmt.Fprint(bw, "  endloop\n endfacet\n")
 	}
@@ -154,7 +164,6 @@ func (m *SurfaceMesh) writeSTL(w io.Writer) error {
 	return bw.Flush()
 }
 
-// triNormal returns the unit normal of triangle a-b-c (zero vector for a degenerate).
 func triNormal(a, b, c [3]float64) [3]float64 {
 	u := [3]float64{b[0] - a[0], b[1] - a[1], b[2] - a[2]}
 	v := [3]float64{c[0] - a[0], c[1] - a[1], c[2] - a[2]}
@@ -164,4 +173,13 @@ func triNormal(a, b, c [3]float64) [3]float64 {
 		return [3]float64{}
 	}
 	return [3]float64{n[0] / mag, n[1] / mag, n[2] / mag}
+}
+
+func triArea(a, b, c [3]float64) float64 {
+	u := [3]float64{b[0] - a[0], b[1] - a[1], b[2] - a[2]}
+	v := [3]float64{c[0] - a[0], c[1] - a[1], c[2] - a[2]}
+	nx := u[1]*v[2] - u[2]*v[1]
+	ny := u[2]*v[0] - u[0]*v[2]
+	nz := u[0]*v[1] - u[1]*v[0]
+	return 0.5 * math.Sqrt(nx*nx+ny*ny+nz*nz)
 }

@@ -10,24 +10,18 @@ import (
 	"strings"
 )
 
-// Cloned from Oblikovati.AddIns.CalculiX's ccx/mshparse.go (package ccx -> elmer only).
-// One deliberate rename beyond the package: gmshTet10ToCcx -> gmshTet10ToElmerOrder — the
-// old name would be pure noise in a codebase with no "ccx" concept anywhere (see
-// task-10-report.md); the swap itself, and the node order it produces, is unchanged
-// (meshfmt.Tet's doc comment: "the same order CalculiX uses for C3D10").
-
-// gmsh MSH 2.2 element type codes we consume.
 const (
-	gmshTet4  = 4  // 4-node linear tetrahedron  -> Elmer type 504
+	gmshLine2 = 1  // 2-node line (boundary of a 2D linear mesh) -> Elmer type 202
+	gmshLine3 = 8  // 3-node line (boundary of a 2D quadratic mesh) -> Elmer type 203
+	gmshTri3  = 2  // 3-node triangle -> Elmer type 303
+	gmshTri6  = 9  // 6-node triangle -> Elmer type 306
+	gmshTet4  = 4  // 4-node linear tetrahedron -> Elmer type 504
 	gmshTet10 = 11 // 10-node quadratic tetrahedron -> Elmer type 510
-	gmshTri3  = 2  // 3-node triangle (boundary of a linear mesh)
-	gmshTri6  = 9  // 6-node triangle (boundary of a quadratic mesh)
 )
 
 // parseMSH reads a gmsh MSH version-2.2 ASCII mesh into a TetMesh. Tetrahedra are
-// re-ordered from gmsh's node numbering to the CalculiX/Elmer C3D10 numbering; boundary
-// triangles are collected for face-group binding. Volume tets and surface triangles
-// are the only element kinds kept.
+// re-ordered from gmsh's node numbering to the Elmer 504/510 numbering; boundary
+// triangles are collected for face-group binding.
 func parseMSH(r io.Reader) (*TetMesh, error) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 1024*1024), 16*1024*1024)
@@ -53,54 +47,86 @@ func parseMSH(r io.Reader) (*TetMesh, error) {
 	return mesh, nil
 }
 
-// readNodes consumes a $Nodes block: a count line then "id x y z" rows.
 func readNodes(sc *bufio.Scanner, mesh *TetMesh) error {
 	count, err := scanCount(sc, "$Nodes")
 	if err != nil {
 		return err
 	}
 	mesh.Nodes = make([]Node, 0, count)
-	for i := 0; i < count && sc.Scan(); i++ {
-		f := strings.Fields(sc.Text())
-		if len(f) < 4 {
-			return fmt.Errorf("msh node line %d malformed: %q", i, sc.Text())
+	for i := 0; i < count; i++ {
+		if !sc.Scan() {
+			return fmt.Errorf("msh $Nodes truncated at line %d of %d", i, count)
 		}
-		id, _ := strconv.Atoi(f[0])
-		x, _ := strconv.ParseFloat(f[1], 64)
-		y, _ := strconv.ParseFloat(f[2], 64)
-		z, _ := strconv.ParseFloat(f[3], 64)
-		mesh.Nodes = append(mesh.Nodes, Node{ID: id, X: x, Y: y, Z: z})
+		node, err := parseNodeLine(i, sc.Text())
+		if err != nil {
+			return err
+		}
+		mesh.Nodes = append(mesh.Nodes, node)
 	}
 	return nil
 }
 
-// readElements consumes an $Elements block, keeping tetrahedra (as volume elements)
-// and triangles (as boundary facets); all other element kinds are ignored.
+func parseNodeLine(index int, line string) (Node, error) {
+	f := strings.Fields(line)
+	if len(f) < 4 {
+		return Node{}, fmt.Errorf("msh node line %d malformed: %q", index, line)
+	}
+	id, err := strconv.Atoi(f[0])
+	if err != nil {
+		return Node{}, fmt.Errorf("msh node line %d invalid id %q: %w", index, f[0], err)
+	}
+	x, err := strconv.ParseFloat(f[1], 64)
+	if err != nil {
+		return Node{}, fmt.Errorf("msh node line %d invalid x %q: %w", index, f[1], err)
+	}
+	y, err := strconv.ParseFloat(f[2], 64)
+	if err != nil {
+		return Node{}, fmt.Errorf("msh node line %d invalid y %q: %w", index, f[2], err)
+	}
+	z, err := strconv.ParseFloat(f[3], 64)
+	if err != nil {
+		return Node{}, fmt.Errorf("msh node line %d invalid z %q: %w", index, f[3], err)
+	}
+	return Node{ID: id, X: x, Y: y, Z: z}, nil
+}
+
 func readElements(sc *bufio.Scanner, mesh *TetMesh) error {
 	count, err := scanCount(sc, "$Elements")
 	if err != nil {
 		return err
 	}
-	for i := 0; i < count && sc.Scan(); i++ {
+	for i := 0; i < count; i++ {
+		if !sc.Scan() {
+			return fmt.Errorf("msh $Elements truncated at line %d of %d", i, count)
+		}
 		nums, err := parseInts(sc.Text())
 		if err != nil || len(nums) < 3 {
 			return fmt.Errorf("msh element line %d malformed: %q", i, sc.Text())
 		}
-		addElement(mesh, nums)
+		if err := addElement(mesh, i, nums); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-// addElement appends one parsed element row to the mesh as a tet or boundary facet.
-// Row layout (MSH 2.2): id, type, ntags, <ntags tags>, node-ids...
-func addElement(mesh *TetMesh, nums []int) {
+func addElement(mesh *TetMesh, index int, nums []int) error {
 	id, etype, ntags := nums[0], nums[1], nums[2]
+	if ntags < 0 || 3+ntags > len(nums) {
+		return fmt.Errorf("msh element line %d invalid tag count %d for %d tokens", index, ntags, len(nums))
+	}
 	nodes := nums[3+ntags:]
 	switch etype {
 	case gmshTet10:
-		mesh.Elements = append(mesh.Elements, TetElement{ID: id, Nodes: gmshTet10ToElmerOrder(nodes)})
+		if len(nodes) != 10 {
+			return fmt.Errorf("msh tet10 element %d has %d nodes, want 10", id, len(nodes))
+		}
+		mesh.Elements = append(mesh.Elements, TetElement{ID: id, Nodes: gmshTet10ToElmerOrder(nodes), Body: bodyTag(nums, ntags)})
 	case gmshTet4:
-		mesh.Elements = append(mesh.Elements, TetElement{ID: id, Nodes: append([]int(nil), nodes...)})
+		if len(nodes) != 4 {
+			return fmt.Errorf("msh tet4 element %d has %d nodes, want 4", id, len(nodes))
+		}
+		mesh.Elements = append(mesh.Elements, TetElement{ID: id, Nodes: append([]int(nil), nodes...), Body: bodyTag(nums, ntags)})
 	case gmshTri6, gmshTri3:
 		if len(nodes) >= 3 {
 			mesh.Surface = append(mesh.Surface, BoundaryFacet{
@@ -110,11 +136,16 @@ func addElement(mesh *TetMesh, nums []int) {
 			})
 		}
 	}
+	return nil
 }
 
-// elementaryTag returns the gmsh elementary (geometric) entity tag of an element row.
-// In MSH 2.2 the tags are [physical, elementary, ...]; the elementary tag (the second,
-// when present) identifies the model surface a boundary triangle lies on.
+func bodyTag(nums []int, ntags int) int {
+	if ntags >= 2 && nums[4] > 0 {
+		return nums[4] - 1
+	}
+	return 0
+}
+
 func elementaryTag(nums []int, ntags int) int {
 	switch {
 	case ntags >= 2:
@@ -126,12 +157,6 @@ func elementaryTag(nums []int, ntags int) int {
 	}
 }
 
-// gmshTet10ToElmerOrder reorders a gmsh 10-node tetrahedron into CalculiX/Elmer C3D10
-// numbering. The corner nodes (1-4) and the first four mid-edge nodes match; gmsh's last
-// two mid-edge nodes are swapped relative to Abaqus/CalculiX/Elmer (gmsh node 9 =
-// mid(3,4), node 10 = mid(2,4); C3D10/Elmer wants them the other way round). Same
-// permutation Oblikovati.AddIns.CalculiX's ccx/mshparse.go (gmshTet10ToCcx) and the
-// upstream gmsh2ccx converter apply.
 func gmshTet10ToElmerOrder(g []int) []int {
 	if len(g) != 10 {
 		return append([]int(nil), g...)
@@ -141,19 +166,17 @@ func gmshTet10ToElmerOrder(g []int) []int {
 	return c
 }
 
-// scanCount reads the integer count line that follows a block header.
 func scanCount(sc *bufio.Scanner, block string) (int, error) {
 	if !sc.Scan() {
 		return 0, fmt.Errorf("msh: %s block truncated before count", block)
 	}
 	n, err := strconv.Atoi(strings.TrimSpace(sc.Text()))
-	if err != nil {
-		return 0, fmt.Errorf("msh: %s count %q: %w", block, sc.Text(), err)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("msh: %s count %q invalid", block, sc.Text())
 	}
 	return n, nil
 }
 
-// parseInts splits a whitespace-separated line of integers.
 func parseInts(line string) ([]int, error) {
 	f := strings.Fields(line)
 	out := make([]int, len(f))
