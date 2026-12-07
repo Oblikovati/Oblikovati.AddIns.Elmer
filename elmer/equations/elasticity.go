@@ -123,7 +123,7 @@ func setLinearSystemKeys(s *sif.Section, eq femmodel.EquationObject) {
 	s.Set("Linear System Max Iterations", eq.LinearIterations)
 	s.Set("Linear System Convergence Tolerance", eq.LinearTolerance)
 	s.Set("Linear System Preconditioning", eq.LinearPreconditioning)
-	s.Set("Linear System Abort Not Converged", false)
+	s.Set("Linear System Abort Not Converged", true)
 	s.Set("Linear System Residual Output", 1)
 	s.Set("Linear System Precondition Recompute", 1)
 	s.Set("Steady State Convergence Tolerance", eq.SteadyStateTolerance)

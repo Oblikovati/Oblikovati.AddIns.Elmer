@@ -30,10 +30,14 @@ type cgoHostCaller struct{}
 func (cgoHostCaller) Call(method string, req []byte) ([]byte, error) {
 	mu.Lock()
 	call, freeFn := hostCall, hostFree
-	mu.Unlock()
 	if call == nil {
+		mu.Unlock()
 		return nil, errors.New("elmer: host not connected")
 	}
+	rpcWG.Add(1)
+	mu.Unlock()
+	defer rpcWG.Done()
+
 	cMethod := C.CString(method)
 	defer C.free(unsafe.Pointer(cMethod))
 
@@ -51,7 +55,9 @@ func (cgoHostCaller) Call(method string, req []byte) ([]byte, error) {
 		return nil, errors.New("elmer: host call failed")
 	}
 	out := C.GoBytes(unsafe.Pointer(resp), respLen)
-	C.host_free(freeFn, resp)
+	if freeFn != nil {
+		C.host_free(freeFn, resp)
+	}
 	if rc != C.OBK_OK {
 		return nil, errors.New(string(out)) // host-formatted error message
 	}

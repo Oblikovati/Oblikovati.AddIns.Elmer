@@ -6,9 +6,11 @@
 package elmer
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"sync"
+	"time"
 
 	"oblikovati.org/api/client"
 	"oblikovati.org/api/types"
@@ -29,6 +31,10 @@ type Engine struct {
 	api  *client.Client
 
 	mu            sync.Mutex
+	wg            sync.WaitGroup
+	ctx           context.Context
+	cancel        context.CancelFunc
+	closed        bool
 	analysis      *femmodel.Analysis
 	resultField   string
 	activeBCKind  string
@@ -44,9 +50,14 @@ type Engine struct {
 	validationMsg map[string]string
 	running       bool
 	scratchDir    string
+	monitorLines  []wire.LogLineSpec
+	monitorProg   float64
+	monitorLabel  string
 
-	solve  func(dir string) (string, error)
-	mesher func() (VolumeMesher, error)
+	solve        func(dir string) (string, error)
+	solveTimeout time.Duration
+	meshTimeout  time.Duration
+	mesher       func() (VolumeMesher, error)
 }
 
 type engineUISnapshot struct {
@@ -70,9 +81,12 @@ type engineUISnapshot struct {
 //
 //	eng := elmer.NewEngine(caller)
 func NewEngine(host HostCaller) *Engine {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Engine{
 		host:          host,
 		api:           client.New(host),
+		ctx:           ctx,
+		cancel:        cancel,
 		analysis:      femmodel.NewDefaultAnalysis(),
 		resultField:   resultFieldVonMises,
 		activeBCKind:  "force",
@@ -81,9 +95,67 @@ func NewEngine(host HostCaller) *Engine {
 		loadsVis:      true,
 		resultsVis:    true,
 		validationMsg: make(map[string]string),
-		solve:         runElmerSolver,
+		monitorLabel:  "Ready",
+		solveTimeout:  defaultSolverTimeout,
+		meshTimeout:   defaultMeshTimeout,
 		mesher:        defaultVolumeMesher,
 	}
+}
+
+// Shutdown cancels any active solve or meshing subprocess, waits for all background
+// goroutines to finish, and removes host viewport overlays and legend. Safe to call
+// multiple times.
+//
+// Example:
+//
+//	eng.Shutdown()
+func (e *Engine) Shutdown() {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
+	e.closed = true
+	cancel := e.cancel
+	e.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	e.wg.Wait()
+	e.clearAllOverlays()
+}
+
+func (e *Engine) clearAllOverlays() {
+	if e.host == nil {
+		return
+	}
+	_, _ = e.api.Graphics().DeleteLegend(ResultLegendID)
+	for _, id := range []string{resultClientID, supportsClientID, loadsClientID, meshPreviewClientID} {
+		_ = e.api.Graphics().Delete(id)
+	}
+}
+
+func (e *Engine) goRun(fn func()) {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
+	e.wg.Add(1)
+	e.mu.Unlock()
+	go func() {
+		defer e.wg.Done()
+		fn()
+	}()
+}
+
+func (e *Engine) engineContext() context.Context {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.ctx == nil {
+		return context.Background()
+	}
+	return e.ctx
 }
 
 func defaultVolumeMesher() (VolumeMesher, error) {
@@ -226,17 +298,17 @@ func (e *Engine) onCommandStarted(ev []byte) {
 func (e *Engine) dispatchAsyncCommand(commandID string) {
 	switch commandID {
 	case AddBCCommandID:
-		go func() { _ = e.AddBoundaryFromPanel() }()
+		e.goRun(func() { _ = e.AddBoundaryFromPanel() })
 	case ShowPanelCommandID, ShowPanelAssemblyCommandID:
-		go func() { _, _ = e.ShowPanel() }()
+		e.goRun(func() { _, _ = e.ShowPanel() })
 	case ShowTreeCommandID:
-		go func() { _, _ = e.ShowTree() }()
+		e.goRun(func() { _, _ = e.ShowTree() })
 	case ShowMonitorCommandID:
-		go func() { _, _ = e.ShowMonitor() }()
+		e.goRun(func() { _, _ = e.ShowMonitor() })
 	case FinishElmerCommandID:
-		go func() { _, _ = e.FinishEnvironment() }()
+		e.goRun(func() { _, _ = e.FinishEnvironment() })
 	case ResetStudyCommandID:
-		go func() { _ = e.ResetStudy() }()
+		e.goRun(func() { _ = e.ResetStudy() })
 	}
 }
 
@@ -258,7 +330,7 @@ func (e *Engine) onPanelReferencesChanged(ev []byte) {
 func (e *Engine) onPanelBreadcrumbClicked(ev []byte) {
 	var b wire.PanelBreadcrumbClickedEvent
 	if json.Unmarshal(ev, &b) == nil && b.WindowId == PanelID && e.host != nil {
-		go func() { _, _ = e.ShowPanel() }()
+		e.goRun(func() { _, _ = e.ShowPanel() })
 	}
 }
 
@@ -271,13 +343,17 @@ func (e *Engine) onBrowserNode(ev []byte) {
 
 func (e *Engine) launchStudy() {
 	e.mu.Lock()
-	if e.running {
+	if e.running || e.closed {
 		e.mu.Unlock()
 		return
 	}
 	e.running = true
+	e.wg.Add(1)
 	e.mu.Unlock()
-	go e.runAndReport()
+	go func() {
+		defer e.wg.Done()
+		e.runAndReport()
+	}()
 }
 
 func (e *Engine) runAndReport() {

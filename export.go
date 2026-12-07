@@ -29,10 +29,11 @@ var (
 	idC  = C.CString(addInID)
 	manC = C.CString(manifestJSON)
 
-	mu       sync.Mutex    // guards the host callbacks and the engine
-	hostCall C.ObkHostCall // host RPC entry (set on Activate)
-	hostFree C.ObkHostFree // frees host-owned response buffers
-	engine   *elmer.Engine // active FEA engine, nil when inactive
+	mu       sync.Mutex     // guards the host callbacks and the engine
+	rpcWG    sync.WaitGroup // tracks in-flight C.host_call invocations so Deactivate waits safely
+	hostCall C.ObkHostCall  // host RPC entry (set on Activate)
+	hostFree C.ObkHostFree  // frees host-owned response buffers
+	engine   *elmer.Engine  // active FEA engine, nil when inactive
 )
 
 //export ObkAddInId
@@ -72,9 +73,16 @@ func ObkAddInActivate(call C.ObkHostCall, freeFn C.ObkHostFree) C.int {
 //export ObkAddInDeactivate
 func ObkAddInDeactivate() C.int {
 	mu.Lock()
-	defer mu.Unlock()
+	eng := engine
 	engine = nil
+	mu.Unlock()
+	if eng != nil {
+		eng.Shutdown()
+	}
+	mu.Lock()
 	hostCall, hostFree = nil, nil
+	mu.Unlock()
+	rpcWG.Wait()
 	return C.OBK_OK
 }
 
