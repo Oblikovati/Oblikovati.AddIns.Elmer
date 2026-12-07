@@ -11,34 +11,111 @@ import (
 	"oblikovati.org/elmer/elmer/vtu"
 )
 
-// Result field identifiers selectable in the Study Panel and Multiphysics BrowserPane.
 const (
-	resultFieldVonMises     = "vonmises"
-	resultFieldDisplacement = "displacement"
-	resultFieldTemperature  = "temperature"
-	resultFieldPotential    = "potential"
+	resultFieldVonMises      = "vonmises"
+	resultFieldDisplacement  = "displacement"
+	resultFieldDispX         = "disp_x"
+	resultFieldDispY         = "disp_y"
+	resultFieldDispZ         = "disp_z"
+	resultFieldTemperature   = "temperature"
+	resultFieldPotential     = "potential"
+	resultFieldElectricField = "electric_field"
+	resultFieldTresca        = "tresca"
+	resultFieldPrincipal     = "principal_stress"
+	resultFieldVelocity      = "velocity"
+	resultFieldPressure      = "pressure"
+	resultFieldMagFlux       = "magnetic_flux_density"
+	resultFieldJouleHeat     = "joule_heating"
+	resultFieldHeatFlux      = "temperature_flux"
 )
 
 // ResultLegendID is the 2D screen-space ViewportLegend HUD card id owned by Elmer.
 const ResultLegendID = "com.oblikovati.elmer.legend"
 
-// resultClientID is the client-graphics group the result flood plot is pushed under.
 const resultClientID = "elmer.result"
 
-func resultFieldFor(res *vtu.Result, kind string) ([]float64, string, string, error) {
-	switch kind {
-	case resultFieldDisplacement:
-		vals, comps, ok := res.Field("displacement")
-		if !ok || comps != 3 {
-			return nil, "", "", fmt.Errorf("elmer: VTU has no 3-component %q field", "displacement")
+func defaultResultFieldFor(s StudySettings, preferred string) string {
+	switch preferred {
+	case resultFieldTemperature, resultFieldHeatFlux:
+		if s.HeatEnabled {
+			return preferred
 		}
-		return magnitudes(vals), "displacement", "m", nil
-	case resultFieldTemperature:
-		return scalarVTUField(res, "temperature", "temperature", "K")
-	case resultFieldPotential:
-		return scalarVTUField(res, "potential", "electric potential", "V")
-	default:
+	case resultFieldPotential, resultFieldElectricField:
+		if s.ElectrostaticsEnabled {
+			return preferred
+		}
+	case resultFieldVonMises, resultFieldDisplacement, resultFieldDispX, resultFieldDispY, resultFieldDispZ, resultFieldTresca, resultFieldPrincipal:
+		if s.ElasticityEnabled() {
+			return preferred
+		}
+	}
+	if s.ElasticityEnabled() {
+		if s.Equation.CalculateStresses {
+			return resultFieldVonMises
+		}
+		return resultFieldDisplacement
+	}
+	if s.HeatEnabled {
+		return resultFieldTemperature
+	}
+	if s.ElectrostaticsEnabled {
+		return resultFieldPotential
+	}
+	return preferred
+}
+
+type vtuFieldSpec struct {
+	vtuName string
+	label   string
+	unit    string
+	mode    string // "scalar", "mag", "comp0", "comp1", "comp2"
+}
+
+var vtuFieldSpecs = map[string]vtuFieldSpec{
+	resultFieldDisplacement:  {"displacement", "displacement", "m", "mag"},
+	resultFieldDispX:         {"displacement", "displacement X", "m", "comp0"},
+	resultFieldDispY:         {"displacement", "displacement Y", "m", "comp1"},
+	resultFieldDispZ:         {"displacement", "displacement Z", "m", "comp2"},
+	resultFieldTemperature:   {"temperature", "temperature", "K", "scalar"},
+	resultFieldPotential:     {"potential", "electric potential", "V", "scalar"},
+	resultFieldElectricField: {"electric field", "electric field", "V/m", "mag"},
+	resultFieldTresca:        {"tresca", "Tresca stress", "Pa", "scalar"},
+	resultFieldPrincipal:     {"principal stress", "max principal stress", "Pa", "comp0"},
+	resultFieldVelocity:      {"velocity", "velocity", "m/s", "mag"},
+	resultFieldPressure:      {"pressure", "pressure", "Pa", "scalar"},
+	resultFieldMagFlux:       {"magnetic flux density", "magnetic flux density", "T", "mag"},
+	resultFieldJouleHeat:     {"joule heating", "Joule heating", "W/m³", "scalar"},
+	resultFieldHeatFlux:      {"temperature flux", "heat flux", "W/m²", "mag"},
+	"stress_xx":              {"stress_xx", "stress_xx", "Pa", "scalar"},
+	"stress_yy":              {"stress_yy", "stress_yy", "Pa", "scalar"},
+	"stress_zz":              {"stress_zz", "stress_zz", "Pa", "scalar"},
+	"stress_xy":              {"stress_xy", "stress_xy", "Pa", "scalar"},
+	"stress_yz":              {"stress_yz", "stress_yz", "Pa", "scalar"},
+	"stress_xz":              {"stress_xz", "stress_xz", "Pa", "scalar"},
+	"strain_xx":              {"strain_xx", "strain_xx", "-", "scalar"},
+	"strain_yy":              {"strain_yy", "strain_yy", "-", "scalar"},
+	"strain_zz":              {"strain_zz", "strain_zz", "-", "scalar"},
+	"strain_xy":              {"strain_xy", "strain_xy", "-", "scalar"},
+	"strain_yz":              {"strain_yz", "strain_yz", "-", "scalar"},
+	"strain_xz":              {"strain_xz", "strain_xz", "-", "scalar"},
+}
+
+func resultFieldFor(res *vtu.Result, kind string) ([]float64, string, string, error) {
+	spec, ok := vtuFieldSpecs[kind]
+	if !ok {
 		return scalarVTUField(res, "vonmises", "von Mises stress", "Pa")
+	}
+	switch spec.mode {
+	case "mag":
+		return vectorMagVTUField(res, spec.vtuName, spec.label, spec.unit)
+	case "comp0":
+		return vectorCompVTUField(res, spec.vtuName, 0, spec.label, spec.unit)
+	case "comp1":
+		return vectorCompVTUField(res, spec.vtuName, 1, spec.label, spec.unit)
+	case "comp2":
+		return vectorCompVTUField(res, spec.vtuName, 2, spec.label, spec.unit)
+	default:
+		return scalarVTUField(res, spec.vtuName, spec.label, spec.unit)
 	}
 }
 
@@ -50,6 +127,26 @@ func scalarVTUField(res *vtu.Result, vtuName, label, unit string) ([]float64, st
 	return vals, label, unit, nil
 }
 
+func vectorMagVTUField(res *vtu.Result, vtuName, label, unit string) ([]float64, string, string, error) {
+	vals, comps, ok := res.Field(vtuName)
+	if !ok || comps != 3 {
+		return nil, "", "", fmt.Errorf("elmer: VTU has no 3-component %q field", vtuName)
+	}
+	return magnitudes(vals), label, unit, nil
+}
+
+func vectorCompVTUField(res *vtu.Result, vtuName string, comp int, label, unit string) ([]float64, string, string, error) {
+	vals, comps, ok := res.Field(vtuName)
+	if !ok || comps != 3 {
+		return nil, "", "", fmt.Errorf("elmer: VTU has no 3-component %q field", vtuName)
+	}
+	out := make([]float64, len(vals)/3)
+	for i := range out {
+		out[i] = vals[3*i+comp]
+	}
+	return out, label, unit, nil
+}
+
 func magnitudes(vals []float64) []float64 {
 	out := make([]float64, len(vals)/3)
 	for i := range out {
@@ -59,20 +156,39 @@ func magnitudes(vals []float64) []float64 {
 	return out
 }
 
-// scaleFieldForDisplay converts SI VTU scalars into engineering units and picks the
-// built-in perceptual colormap (ColormapPlasma for thermal, ColormapCoolWarm for signed
-// potential, ColormapViridis for stress/displacement).
+type displayFieldSpec struct {
+	title    string
+	unit     string
+	colormap string
+	scaleFn  func(float64) float64
+}
+
+var displayFieldSpecs = map[string]displayFieldSpec{
+	resultFieldTemperature:   {"Temperature", "K", types.ColormapPlasma, nil},
+	resultFieldPotential:     {"Electric Potential", "V", types.ColormapCoolWarm, nil},
+	resultFieldElectricField: {"Electric Field", "V/m", types.ColormapPlasma, nil},
+	resultFieldDisplacement:  {"Displacement Magnitude", "mm", types.ColormapViridis, MToMM},
+	resultFieldDispX:         {"Displacement (disp_x)", "mm", types.ColormapCoolWarm, MToMM},
+	resultFieldDispY:         {"Displacement (disp_y)", "mm", types.ColormapCoolWarm, MToMM},
+	resultFieldDispZ:         {"Displacement (disp_z)", "mm", types.ColormapCoolWarm, MToMM},
+	resultFieldTresca:        {"Tresca Stress", "MPa", types.ColormapViridis, PaToMPa},
+	resultFieldPrincipal:     {"Max Principal Stress", "MPa", types.ColormapCoolWarm, PaToMPa},
+	resultFieldVelocity:      {"Velocity Magnitude", "m/s", types.ColormapViridis, nil},
+	resultFieldPressure:      {"Pressure", "Pa", types.ColormapCoolWarm, nil},
+	resultFieldMagFlux:       {"Magnetic Flux Density", "T", types.ColormapPlasma, nil},
+	resultFieldJouleHeat:     {"Joule Heating", "W/m³", types.ColormapPlasma, nil},
+	resultFieldHeatFlux:      {"Heat Flux", "W/m²", types.ColormapPlasma, nil},
+}
+
 func scaleFieldForDisplay(kind string, siVals []float64) ([]float64, string, string, string) {
-	switch kind {
-	case resultFieldTemperature:
-		return append([]float64(nil), siVals...), "Temperature", "K", types.ColormapPlasma
-	case resultFieldPotential:
-		return append([]float64(nil), siVals...), "Electric Potential", "V", types.ColormapCoolWarm
-	case resultFieldDisplacement:
-		return scaleScalars(siVals, MToMM), "Displacement Magnitude", "mm", types.ColormapViridis
-	default:
+	spec, ok := displayFieldSpecs[kind]
+	if !ok {
 		return scaleScalars(siVals, PaToMPa), "Von Mises Stress", "MPa", types.ColormapViridis
 	}
+	if spec.scaleFn != nil {
+		return scaleScalars(siVals, spec.scaleFn), spec.title, spec.unit, spec.colormap
+	}
+	return append([]float64(nil), siVals...), spec.title, spec.unit, spec.colormap
 }
 
 func scaleScalars(in []float64, fn func(float64) float64) []float64 {
@@ -84,16 +200,21 @@ func scaleScalars(in []float64, fn func(float64) float64) []float64 {
 }
 
 func (e *Engine) renderResult(mesh *TetMesh, res *vtu.Result, kind string) (StudyResult, error) {
+	return e.renderResultDeformed(mesh, res, kind, 0)
+}
+
+func (e *Engine) renderResultDeformed(mesh *TetMesh, res *vtu.Result, kind string, deformScale float64) (StudyResult, error) {
 	siValues, _, _, err := resultFieldFor(res, kind)
 	if err != nil {
 		return StudyResult{}, err
 	}
-	coords, indices, siScalars, err := surfaceRenderData(mesh, res, siValues)
+	coords, indices, siScalars, err := surfaceRenderDataDeformed(mesh, res, siValues, deformScale)
 	if err != nil {
 		return StudyResult{}, err
 	}
 	scalars, title, unit, colormap := scaleFieldForDisplay(kind, siScalars)
-	lo, hi := minMaxSlice(scalars)
+	fullDisplay, _, _, _ := scaleFieldForDisplay(kind, siValues)
+	lo, hi := minMaxSlice(fullDisplay)
 	if _, err := e.api.Graphics().AddNamedFloodPlot(resultClientID, coords, indices, scalars, colormap, 1.0); err != nil {
 		return StudyResult{}, err
 	}
@@ -129,30 +250,81 @@ func buildViewportLegend(title, unit, colormap string, lo, hi float64, visible b
 }
 
 func surfaceRenderData(mesh *TetMesh, res *vtu.Result, values []float64) ([]float64, []int, []float64, error) {
+	return surfaceRenderDataDeformed(mesh, res, values, 0)
+}
+
+func surfaceRenderDataDeformed(mesh *TetMesh, res *vtu.Result, values []float64, deformScale float64) ([]float64, []int, []float64, error) {
 	ptIdx, err := pointIndexForNodes(mesh, res.Points)
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	disp := optionalDisplacement(res, deformScale)
 	byID := mesh.nodeByID()
 	slot := make(map[int]int)
 	var coords, scalars []float64
 	var indices []int
 	for _, bf := range mesh.Surface {
-		for _, nid := range bf.Corners {
-			if _, ok := slot[nid]; !ok {
-				v, err := pointValue(values, ptIdx, nid)
+		for _, tri := range surfaceSubTriangles(bf) {
+			for _, nid := range tri {
+				idx, err := ensureSurfaceSlot(nid, byID, ptIdx, values, disp, deformScale, slot, &coords, &scalars)
 				if err != nil {
 					return nil, nil, nil, err
 				}
-				slot[nid] = len(coords) / 3
-				n := byID[nid]
-				coords = append(coords, n.X/modelUnitM, n.Y/modelUnitM, n.Z/modelUnitM)
-				scalars = append(scalars, v)
+				indices = append(indices, idx)
 			}
-			indices = append(indices, slot[nid])
 		}
 	}
 	return coords, indices, scalars, nil
+}
+
+func optionalDisplacement(res *vtu.Result, deformScale float64) []float64 {
+	if deformScale == 0 {
+		return nil
+	}
+	vals, comps, ok := res.Field("displacement")
+	if !ok || comps != 3 {
+		return nil
+	}
+	return vals
+}
+
+func surfaceSubTriangles(bf BoundaryFacet) [][3]int {
+	if len(bf.Nodes) == 6 {
+		n := bf.Nodes
+		return [][3]int{
+			{n[0], n[3], n[5]},
+			{n[3], n[1], n[4]},
+			{n[5], n[4], n[2]},
+			{n[3], n[4], n[5]},
+		}
+	}
+	return [][3]int{bf.Corners}
+}
+
+func ensureSurfaceSlot(
+	nid int, byID map[int]Node, ptIdx map[int]int, values, disp []float64, deformScale float64,
+	slot map[int]int, coords, scalars *[]float64,
+) (int, error) {
+	if idx, ok := slot[nid]; ok {
+		return idx, nil
+	}
+	v, err := pointValue(values, ptIdx, nid)
+	if err != nil {
+		return 0, err
+	}
+	idx := len(*coords) / 3
+	slot[nid] = idx
+	n := byID[nid]
+	x, y, z := n.X, n.Y, n.Z
+	if disp != nil {
+		pi := ptIdx[nid]
+		x += deformScale * disp[3*pi]
+		y += deformScale * disp[3*pi+1]
+		z += deformScale * disp[3*pi+2]
+	}
+	*coords = append(*coords, x/modelUnitM, y/modelUnitM, z/modelUnitM)
+	*scalars = append(*scalars, v)
+	return idx, nil
 }
 
 func pointValue(values []float64, ptIdx map[int]int, nid int) (float64, error) {
@@ -240,28 +412,30 @@ func remapPointsByCoordinate(sorted []Node, points [][3]float64, eps float64) (m
 		k := quantizeCoord(p, eps)
 		buckets[k] = append(buckets[k], i)
 	}
+	used := make([]bool, len(points))
 	idx := make(map[int]int, len(sorted))
 	for i, n := range sorted {
-		pi, ok := findMatchingPoint(n, points, buckets, eps)
+		pi, ok := findMatchingPoint(n, points, buckets, used, eps)
 		if !ok {
 			return nil, fmt.Errorf(
 				"elmer: VTU point order does not match the mesh's node order and no matching "+
 					"VTU point was found for node index %d (id %d) at (%.9g, %.9g, %.9g) within tolerance %.3g",
 				i, n.ID, n.X, n.Y, n.Z, eps)
 		}
+		used[pi] = true
 		idx[n.ID] = pi
 	}
 	return idx, nil
 }
 
-func findMatchingPoint(n Node, points [][3]float64, buckets map[coordBucket][]int, eps float64) (int, bool) {
+func findMatchingPoint(n Node, points [][3]float64, buckets map[coordBucket][]int, used []bool, eps float64) (int, bool) {
 	base := quantizeCoord([3]float64{n.X, n.Y, n.Z}, eps)
 	for dx := int64(-1); dx <= 1; dx++ {
 		for dy := int64(-1); dy <= 1; dy++ {
 			for dz := int64(-1); dz <= 1; dz++ {
 				k := coordBucket{base[0] + dx, base[1] + dy, base[2] + dz}
 				for _, pi := range buckets[k] {
-					if coordsClose(points[pi], n, eps) {
+					if !used[pi] && coordsClose(points[pi], n, eps) {
 						return pi, true
 					}
 				}
