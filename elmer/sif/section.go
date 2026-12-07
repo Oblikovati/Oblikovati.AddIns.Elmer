@@ -20,6 +20,7 @@ package sif
 
 import (
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -153,14 +154,18 @@ func (s *Section) addSectionRef(key string, ref *Section) {
 // nil error, or a nil value and an error naming the offending key/type/shape.
 func validateValue(key string, v any) (any, error) {
 	switch t := v.(type) {
-	case bool, int, float64, FileAttr, *Section:
+	case bool, int, FileAttr:
 		return t, nil
+	case float64:
+		return validateFloat(key, t)
+	case *Section:
+		return validateSectionRef(key, t)
 	case string:
 		return validateString(key, t)
 	case []int:
 		return validateArray(key, t)
 	case []float64:
-		return validateArray(key, t)
+		return validateFloatArray(key, t)
 	case []string:
 		return validateArray(key, t)
 	case []any:
@@ -171,10 +176,36 @@ func validateValue(key string, v any) (any, error) {
 	}
 }
 
-// validateString rejects "Variable"-prefixed formula strings (formula BCs are out of scope for
-// this deck writer) and passes every other string through unchanged.
+func validateSectionRef(key string, s *Section) (any, error) {
+	if s == nil {
+		return nil, fmt.Errorf("sif: nil *Section reference for key %q", key)
+	}
+	return s, nil
+}
+
+func validateFloat(key string, v float64) (any, error) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return nil, fmt.Errorf("sif: non-finite float %v for key %q", v, key)
+	}
+	return v, nil
+}
+
+func validateFloatArray(key string, arr []float64) (any, error) {
+	if len(arr) == 0 {
+		return nil, fmt.Errorf("sif: empty array for key %q (arrays must have at least one element)", key)
+	}
+	for i, v := range arr {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return nil, fmt.Errorf("sif: non-finite float %v at index %d for key %q", v, i, key)
+		}
+	}
+	return arr, nil
+}
+
+// validateString rejects case-insensitive "Variable"-prefixed formula strings and passes
+// every other string through unchanged.
 func validateString(key, v string) (any, error) {
-	if strings.HasPrefix(v, "Variable") {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(v)), "variable") {
 		return nil, fmt.Errorf("sif: Variable-prefixed formula strings are out of scope for key %q (got %q)", key, v)
 	}
 	return v, nil

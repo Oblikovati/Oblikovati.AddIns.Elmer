@@ -55,8 +55,24 @@ func buildOrder(b *Builder) []*Section {
 	for _, id := range sortedIntKeys(b.boundaries) {
 		order = appendUnique(order, seen, b.boundaries[id])
 	}
-	sort.SliceStable(order, func(i, j int) bool { return order[i].Priority > order[j].Priority })
+	order = appendUnique(order, seen, b.boundaryGroups...)
+	// Keep Simulation and Constants at the top of the deck; sort numbered sections
+	// (such as Solver priority ordering Heat > Electrostatics > Elasticity) by Priority.
+	sort.SliceStable(order, func(i, j int) bool {
+		pi, pj := effectivePriority(order[i]), effectivePriority(order[j])
+		return pi > pj
+	})
 	return order
+}
+
+func effectivePriority(s *Section) int {
+	if s.Name == Simulation {
+		return 1<<30 + s.Priority
+	}
+	if s.Name == Constants {
+		return (1<<30 - 1) + s.Priority
+	}
+	return s.Priority
 }
 
 // appendUnique appends every non-nil section in secs not already in seen, in argument order.
@@ -202,10 +218,16 @@ func formatFloat(v float64) string {
 // writeFileAttr renders a FileAttr as its "/"-split parts, each quoted, with no type word —
 // the one deviation from "always emit a type word" (see the package doc comment).
 func writeFileAttr(buf *bytes.Buffer, key string, fa FileAttr) {
-	parts := strings.Split(string(fa), "/")
-	quoted := make([]string, len(parts))
-	for i, p := range parts {
-		quoted[i] = strconv.Quote(p)
+	raw := strings.Split(string(fa), "/")
+	quoted := make([]string, 0, len(raw))
+	for _, p := range raw {
+		if p == "" {
+			continue
+		}
+		quoted = append(quoted, strconv.Quote(p))
+	}
+	if len(quoted) == 0 {
+		quoted = append(quoted, strconv.Quote(""))
 	}
 	fmt.Fprintf(buf, "  %s = %s\n", key, strings.Join(quoted, " "))
 }

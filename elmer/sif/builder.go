@@ -21,11 +21,12 @@ type bodyGroup struct {
 // children created lazily on first use), numbered boundary conditions, and arbitrary custom
 // sections. Write walks a Builder to produce deck text; Builder itself never touches io.
 type Builder struct {
-	simulation *Section
-	constants  *Section
-	bodyByID   map[int]*bodyGroup
-	boundaries map[int]*Section
-	custom     []*Section
+	simulation     *Section
+	constants      *Section
+	bodyByID       map[int]*bodyGroup
+	boundaries     map[int]*Section
+	boundaryGroups []*Section
+	custom         []*Section
 }
 
 // NewBuilder returns an empty deck builder ready for Simulation/Material/... calls.
@@ -186,6 +187,34 @@ func (b *Builder) Boundary(boundary int, key string, v any) {
 		b.boundaries[boundary] = s
 	}
 	s.Set(key, v)
+}
+
+// BoundaryGroup creates (or reuses an existing) Boundary Condition section targeting all
+// boundary ids in ids together as "Target Boundaries(N) = Integer ...", so area-normalized
+// loads (Force / Heat Flux Normalize by Area) normalize across the combined area of all
+// faces in the group instead of multiplying the load by face count.
+//
+// Example:
+//
+//	bc := b.AddBoundaryCondition([]int{2, 3})
+//	bc.Set("Force 3", -1000.0)
+//	bc.Set("Force 3 Normalize by Area", true)
+func (b *Builder) AddBoundaryCondition(ids []int) *Section {
+	if len(ids) == 1 {
+		id := ids[0]
+		s, ok := b.boundaries[id]
+		if !ok {
+			s = mustSection(BoundaryCondition)
+			s.Set("Target Boundaries", []int{id})
+			b.boundaries[id] = s
+		}
+		return s
+	}
+	s := mustSection(BoundaryCondition)
+	cp := append([]int(nil), ids...)
+	s.Set("Target Boundaries", cp)
+	b.boundaryGroups = append(b.boundaryGroups, s)
+	return s
 }
 
 // AddSection appends s to the deck as a custom section, written before Simulation. Used for
