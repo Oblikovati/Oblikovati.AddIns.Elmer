@@ -6,9 +6,16 @@ import "fmt"
 
 // Canonical equation kind identifiers stored in EquationObject.Kind.
 const (
-	EquationElasticity     = "elasticity"
-	EquationHeat           = "heat"
-	EquationElectrostatics = "electrostatics"
+	EquationElasticity       = "elasticity"
+	EquationDeformation      = "deformation"
+	EquationHeat             = "heat"
+	EquationElectrostatics   = "electrostatics"
+	EquationStaticCurrent    = "staticcurrent"
+	EquationFlux             = "flux"
+	EquationElectricForce    = "electricforce"
+	EquationFlow             = "flow"
+	EquationMagnetodynamic   = "magnetodynamic"
+	EquationMagnetodynamic2D = "magnetodynamic2D"
 )
 
 // BoundaryObject is one explicit face-scoped boundary condition in the multiphysics study.
@@ -141,24 +148,57 @@ func (a *Analysis) SetEquationEnabled(kind string, enabled bool) error {
 	return nil
 }
 
+var defaultEquationsByKind = map[string]func() EquationObject{
+	EquationElasticity:       DefaultElasticityEquation,
+	EquationDeformation:      func() EquationObject { return defaultNonlinearEquation(EquationDeformation, 10) },
+	EquationHeat:             DefaultHeatEquation,
+	EquationElectrostatics:   DefaultElectrostaticsEquation,
+	EquationStaticCurrent:    func() EquationObject { return defaultIterativeEquation(EquationStaticCurrent, 25) },
+	EquationFlux:             func() EquationObject { return defaultIterativeEquation(EquationFlux, 5) },
+	EquationElectricForce:    func() EquationObject { return EquationObject{Kind: EquationElectricForce, Priority: 5} },
+	EquationFlow:             func() EquationObject { return defaultNonlinearEquation(EquationFlow, 25) },
+	EquationMagnetodynamic:   func() EquationObject { return defaultIterativeEquation(EquationMagnetodynamic, 20) },
+	EquationMagnetodynamic2D: func() EquationObject { return defaultIterativeEquation(EquationMagnetodynamic2D, 20) },
+}
+
 func defaultEquationByKind(kind string) (EquationObject, error) {
-	switch kind {
-	case EquationElasticity:
-		return DefaultElasticityEquation(), nil
-	case EquationHeat:
-		return DefaultHeatEquation(), nil
-	case EquationElectrostatics:
-		return DefaultElectrostaticsEquation(), nil
-	default:
-		return EquationObject{}, fmt.Errorf("femmodel: unknown equation kind %q, want elasticity, heat, or electrostatics", kind)
+	fn, ok := defaultEquationsByKind[kind]
+	if !ok {
+		return EquationObject{}, fmt.Errorf("femmodel: unknown equation kind %q", kind)
 	}
+	return fn(), nil
+}
+
+func defaultIterativeEquation(kind string, priority int) EquationObject {
+	return EquationObject{
+		Kind:                  kind,
+		Priority:              priority,
+		LinearSolverType:      "Iterative",
+		LinearIterativeMethod: "BiCGStab",
+		LinearPreconditioning: "ILU0",
+		LinearIterations:      500,
+		LinearTolerance:       1e-8,
+		SteadyStateTolerance:  1e-5,
+	}
+}
+
+func defaultNonlinearEquation(kind string, priority int) EquationObject {
+	eq := defaultIterativeEquation(kind, priority)
+	eq.NonlinearMaxIter = 20
+	eq.NonlinearTolerance = 1e-6
+	eq.NonlinearRelaxation = 1.0
+	return eq
 }
 
 func (a *Analysis) insertEquationOrdered(target EquationObject) {
 	if a.HasEquation(target.Kind) {
 		return
 	}
-	order := []string{EquationElasticity, EquationHeat, EquationElectrostatics}
+	order := []string{
+		EquationElasticity, EquationDeformation, EquationFlow, EquationStaticCurrent,
+		EquationMagnetodynamic, EquationMagnetodynamic2D, EquationHeat,
+		EquationElectrostatics, EquationFlux, EquationElectricForce,
+	}
 	next := make([]EquationObject, 0, len(a.equations)+1)
 	for _, k := range order {
 		if k == target.Kind {
