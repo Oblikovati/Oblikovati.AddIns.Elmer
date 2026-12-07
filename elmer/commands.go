@@ -189,6 +189,7 @@ func (e *Engine) RegisterCommands() error {
 //
 //	_, err := eng.FinishEnvironment()
 func (e *Engine) FinishEnvironment() (wire.OKResult, error) {
+	e.clearAllOverlays()
 	return e.api.UI().ExitParallelEnvironment()
 }
 
