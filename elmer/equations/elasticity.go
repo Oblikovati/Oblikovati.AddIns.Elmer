@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-// Package equations writes the per-physics deck fragments (stress solver, material,
-// boundary conditions) onto a shared sif.Builder. It depends only on femmodel (the
-// domain-shaped input values) and sif (the deck-writing primitives) — never on package
-// elmer itself, so deck.go (which DOES import equations) can never form an import cycle.
+// Package equations writes the per-physics deck fragments (solvers, materials, body forces,
+// initial conditions, and boundary conditions) onto a shared sif.Builder.
 package equations
 
 import (
@@ -13,139 +11,202 @@ import (
 	"oblikovati.org/elmer/elmer/sif"
 )
 
-// gPaToPa converts a Young's modulus from GPa (femmodel.MaterialObject's unit) to the
-// Pascals Elmer's SIF dialect expects.
-const gPaToPa = 1e9
+const (
+	gPaToPa               = 1e9
+	gCm3ToKgM3            = 1000.0
+	stressSolverProcedure = sif.FileAttr("StressSolve/StressSolver")
+)
 
-// gCm3ToKgM3 converts a density from g/cm3 (femmodel.MaterialObject's unit) to the kg/m3
-// Elmer's SIF dialect expects.
-const gCm3ToKgM3 = 1000.0
-
-// stressSolverProcedure is the fixed Elmer library/routine pair for the linear-elasticity
-// stress solver, matching the vendored solver-validated smoke case
-// (vendor-src/elmer/test/case.sif).
-const stressSolverProcedure = sif.FileAttr("StressSolve/StressSolver")
-
-// ElasticityInput is everything WriteElasticity needs to render one elasticity equation
-// across one or more bodies: the resolved mesh body ids, the material and equation
-// settings (femmodel-shaped), the resolved boundary ids per constraint kind, the load
-// vectors/magnitudes those boundaries apply, and the shared ResultOutput solver section
-// deck.go builds once per deck (never nil — see WriteElasticity's guard).
-//
-// Example:
-//
-//	in := equations.ElasticityInput{
-//		Bodies: []int{1}, Material: mat, Eq: eq,
-//		FixedBIDs: []int{1}, ForceBIDs: []int{2}, ForceN: [3]float64{0, 0, -1000},
-//		OutputSolver: outSolver,
-//	}
-//	err := equations.WriteElasticity(b, in)
-type ElasticityInput struct {
-	Bodies       []int // mesh body ids
-	Material     femmodel.MaterialObject
-	Eq           femmodel.EquationObject
-	FixedBIDs    []int // boundary ids
-	ForceBIDs    []int
-	ForceN       [3]float64 // per the load default, SI newtons, area-normalized in the deck
-	PressBIDs    []int
-	PressurePa   float64      // positive = pushes INTO the face -> written as Normal Force = -p
-	OutputSolver *sif.Section // shared ResultOutput solver section (deck.go builds it)
+// ForceBC applies a total 3D force vector (in SI newtons) distributed across BIDs.
+type ForceBC struct {
+	BIDs   []int
+	ForceN [3]float64
 }
 
-// WriteElasticity writes one linear-elasticity equation onto b: a shared stress-solver
-// section, per-body material properties, and the fixed/force/pressure boundary conditions
-// resolved onto their boundary ids. Every body in in.Bodies shares the SAME stress-solver
-// and output-solver *sif.Section instances (rendered once, referenced by every body's
-// Active Solvers list) rather than one copy per body.
+// PressureBC applies a normal pressure (Pa; positive = compression into the face unless Reversed).
+type PressureBC struct {
+	BIDs       []int
+	PressurePa float64
+	Reversed   bool
+}
+
+// DisplacementBC prescribes per-DOF displacement components (m) or roller normal-tangential locks.
+type DisplacementBC struct {
+	BIDs             []int
+	X, Y, Z          *float64
+	NormalTangential bool
+}
+
+// SpringBC applies an elastic foundation stiffness (N/m^3) along BIDs.
+type SpringBC struct {
+	BIDs      []int
+	Stiffness float64
+}
+
+// ElasticityInput configures one linear-elasticity equation across one or more solid bodies.
+type ElasticityInput struct {
+	Bodies          []int
+	Material        femmodel.MaterialObject
+	BodyMaterials   map[int]femmodel.MaterialObject
+	Eq              femmodel.EquationObject
+	FixedBIDs       []int
+	ForceBIDs       []int
+	ForceN          [3]float64
+	PressBIDs       []int
+	PressurePa      float64
+	ForceLoads      []ForceBC
+	PressureLoads   []PressureBC
+	DisplacementBCs []DisplacementBC
+	SpringBCs       []SpringBC
+	CoupledThermal  bool
+	OutputSolver    *sif.Section
+}
+
+// WriteElasticity writes one linear-elasticity equation onto b with a required OutputSolver.
 //
 // Example:
 //
 //	err := equations.WriteElasticity(b, in)
 func WriteElasticity(b *sif.Builder, in ElasticityInput) error {
-	if err := validateElasticityInput(in); err != nil {
+	if err := validateElasticityInput(in, true); err != nil {
 		return err
 	}
-	stress, err := stressSolverSection(in.Eq)
+	return writeElasticityCore(b, in, true)
+}
+
+// WriteElasticityCoupled writes the linear-elasticity solver without appending OutputSolver
+// so coupled decks can attach one shared ResultOutput solver after all active physics solvers.
+//
+// Example:
+//
+//	err := equations.WriteElasticityCoupled(b, elastIn)
+func WriteElasticityCoupled(b *sif.Builder, in ElasticityInput) error {
+	if err := validateElasticityInput(in, false); err != nil {
+		return err
+	}
+	return writeElasticityCore(b, in, false)
+}
+
+func writeElasticityCore(b *sif.Builder, in ElasticityInput, attachOutput bool) error {
+	stress, err := stressSolverSection(in.Eq, in.CoupledThermal)
 	if err != nil {
 		return err
 	}
 	for _, body := range in.Bodies {
-		writeMaterial(b, body, in.Material)
+		mat := materialForBody(body, in.Material, in.BodyMaterials)
+		writeMaterial(b, body, mat, in.CoupledThermal)
+		writeSelfWeight(b, body, mat, in.Eq.SelfWeight)
 		b.AddSolver(body, stress)
-		b.AddSolver(body, in.OutputSolver)
+		if attachOutput && in.OutputSolver != nil {
+			b.AddSolver(body, in.OutputSolver)
+		}
 	}
 	writeBoundaryConditions(b, in)
 	return nil
 }
 
-// validateElasticityInput rejects the two ElasticityInput shapes that would otherwise
-// silently produce a broken or empty deck: no resolved body ids, or a nil OutputSolver
-// (which sif.Section.Set would render as a silent "Integer 0" reference).
-func validateElasticityInput(in ElasticityInput) error {
+func validateElasticityInput(in ElasticityInput, requireOutput bool) error {
 	if len(in.Bodies) == 0 {
 		return fmt.Errorf("equations: ElasticityInput.Bodies is empty, want at least one mesh body id")
 	}
-	if in.OutputSolver == nil {
+	if requireOutput && in.OutputSolver == nil {
 		return fmt.Errorf("equations: ElasticityInput.OutputSolver is nil, want deck.go's shared ResultOutput solver section")
 	}
 	return nil
 }
 
-// stressSolverSection builds the shared linear-elasticity stress-solver section: the
-// StressSolve procedure, the Displacement vector variable, and the linear/steady-state
-// solver settings projected from eq. Calculate Stresses is written only when eq requests
-// it (a false value is simply omitted, matching the "(when set)" deck rule).
-func stressSolverSection(eq femmodel.EquationObject) (*sif.Section, error) {
+func stressSolverSection(eq femmodel.EquationObject, coupledThermal bool) (*sif.Section, error) {
 	s, err := sif.NewSection(sif.Solver)
 	if err != nil {
 		return nil, fmt.Errorf("equations: building stress solver section: %w", err)
 	}
+	s.Priority = eq.Priority
 	s.Set("Equation", "Stress Solver")
 	s.Set("Procedure", stressSolverProcedure)
 	s.Set("Variable", "Displacement")
 	s.Set("Variable DOFs", 3)
-	if eq.CalculateStresses {
-		s.Set("Calculate Stresses", true)
-	}
+	setStressOutputFlags(s, eq, coupledThermal)
+	setEigenFlags(s, eq)
 	s.Set("Optimize Bandwidth", true)
 	s.Set("Stabilize", true)
 	setLinearSystemKeys(s, eq)
 	return s, nil
 }
 
-// setLinearSystemKeys writes the linear-system and steady-state solver keys the reference
-// elasticity solve needs, projected 1:1 from eq's femmodel-neutral fields plus three fixed
-// robustness keys (Abort Not Converged/Residual Output/Precondition Recompute) the M1
-// reference deck always sets the same way.
-func setLinearSystemKeys(s *sif.Section, eq femmodel.EquationObject) {
-	s.Set("Linear System Solver", eq.LinearSolverType)
-	s.Set("Linear System Iterative Method", eq.LinearIterativeMethod)
-	s.Set("Linear System Max Iterations", eq.LinearIterations)
-	s.Set("Linear System Convergence Tolerance", eq.LinearTolerance)
-	s.Set("Linear System Preconditioning", eq.LinearPreconditioning)
-	s.Set("Linear System Abort Not Converged", true)
-	s.Set("Linear System Residual Output", 1)
-	s.Set("Linear System Precondition Recompute", 1)
-	s.Set("Steady State Convergence Tolerance", eq.SteadyStateTolerance)
+func setStressOutputFlags(s *sif.Section, eq femmodel.EquationObject, coupledThermal bool) {
+	if eq.CalculateStresses {
+		s.Set("Calculate Stresses", true)
+	}
+	if eq.CalculatePrincipal {
+		s.Set("Calculate Principal", true)
+	}
+	if eq.CalculateStrains {
+		s.Set("Calculate Strains", true)
+	}
+	if eq.PlaneStress {
+		s.Set("Plane Stress", true)
+	}
+	if eq.DisplaceMesh != nil {
+		s.Set("Displace Mesh", *eq.DisplaceMesh)
+	} else if coupledThermal {
+		s.Set("Displace Mesh", false)
+	}
 }
 
-// writeMaterial sets body's Material section from m, converting Young's modulus and
-// density into the SI units (Pa, kg/m3) the SIF dialect expects.
-func writeMaterial(b *sif.Builder, body int, m femmodel.MaterialObject) {
+func setEigenFlags(s *sif.Section, eq femmodel.EquationObject) {
+	if !eq.EigenAnalysis {
+		return
+	}
+	modes := eq.EigenModes
+	if modes <= 0 {
+		modes = 5
+	}
+	s.Set("Eigen Analysis", true)
+	s.Set("Eigen System Values", modes)
+	s.Set("Eigen System Select", "Smallest Magnitude")
+}
+
+func writeMaterial(b *sif.Builder, body int, m femmodel.MaterialObject, coupledThermal bool) {
 	b.Material(body, "Youngs Modulus", m.YoungGPa*gPaToPa)
 	b.Material(body, "Poisson ratio", m.Poisson)
 	b.Material(body, "Density", m.DensityGCm3*gCm3ToKgM3)
 	b.Material(body, "Name", m.Name)
+	if coupledThermal && m.ThermalExpansion != 0 {
+		b.Material(body, "Heat Expansion Coefficient", m.ThermalExpansion)
+		refT := m.ReferenceTempK
+		if refT <= 0 {
+			refT = 293.15
+		}
+		b.Material(body, "Reference Temperature", refT)
+	}
 }
 
-// writeBoundaryConditions writes every fixed/force/pressure boundary condition in.
+func writeSelfWeight(b *sif.Builder, body int, m femmodel.MaterialObject, accel [3]float64) {
+	if accel == [3]float64{} {
+		return
+	}
+	rho := m.DensityGCm3 * gCm3ToKgM3
+	for i, a := range accel {
+		if a != 0 {
+			b.BodyForce(body, fmt.Sprintf("Stress Bodyforce %d", i+1), rho*a)
+		}
+	}
+}
+
 func writeBoundaryConditions(b *sif.Builder, in ElasticityInput) {
 	writeFixedBCs(b, in.FixedBIDs)
 	writeForceBCs(b, in.ForceBIDs, in.ForceN)
-	writePressureBCs(b, in.PressBIDs, in.PressurePa)
+	writePressureBCs(b, in.PressBIDs, in.PressurePa, false)
+	for _, fc := range in.ForceLoads {
+		writeForceBCs(b, fc.BIDs, fc.ForceN)
+	}
+	for _, pc := range in.PressureLoads {
+		writePressureBCs(b, pc.BIDs, pc.PressurePa, pc.Reversed)
+	}
+	writeDisplacementBCs(b, in.DisplacementBCs)
+	writeSpringBCs(b, in.SpringBCs)
 }
 
-// writeFixedBCs zeroes all three displacement DOFs on each fixed boundary id.
 func writeFixedBCs(b *sif.Builder, ids []int) {
 	for _, id := range ids {
 		b.Boundary(id, "Displacement 1", 0.0)
@@ -154,26 +215,55 @@ func writeFixedBCs(b *sif.Builder, ids []int) {
 	}
 }
 
-// writeForceBCs writes all three force components on each force boundary id, adding the
-// "Force i Normalize by Area" flag only for the nonzero components (a zero component needs
-// no area normalization since it contributes no force either way).
+// writeForceBCs emits one Boundary Condition section spanning all ids so Elmer's
+// "Normalize by Area" divides the total force by the combined area of all faces.
 func writeForceBCs(b *sif.Builder, ids []int, force [3]float64) {
+	if len(ids) == 0 {
+		return
+	}
+	bc := b.AddBoundaryCondition(ids)
+	for i, v := range force {
+		key := fmt.Sprintf("Force %d", i+1)
+		bc.Set(key, v)
+		if v != 0 {
+			bc.Set(key+" Normalize by Area", true)
+		}
+	}
+}
+
+func writePressureBCs(b *sif.Builder, ids []int, pressurePa float64, reversed bool) {
+	normalForce := -pressurePa
+	if reversed {
+		normalForce = pressurePa
+	}
 	for _, id := range ids {
-		for i, v := range force {
-			key := fmt.Sprintf("Force %d", i+1)
-			b.Boundary(id, key, v)
-			if v != 0 {
-				b.Boundary(id, key+" Normalize by Area", true)
+		b.Boundary(id, "Normal Force", normalForce)
+	}
+}
+
+func writeDisplacementBCs(b *sif.Builder, dbs []DisplacementBC) {
+	for _, d := range dbs {
+		for _, id := range d.BIDs {
+			if d.NormalTangential {
+				b.Boundary(id, "Normal-Tangential Displacement", true)
+			}
+			if d.X != nil {
+				b.Boundary(id, "Displacement 1", *d.X)
+			}
+			if d.Y != nil {
+				b.Boundary(id, "Displacement 2", *d.Y)
+			}
+			if d.Z != nil {
+				b.Boundary(id, "Displacement 3", *d.Z)
 			}
 		}
 	}
 }
 
-// writePressureBCs writes each pressure boundary id's Normal Force, negating pressurePa —
-// a positive user-facing pressure pushes INTO the face (compression), but Elmer's Normal
-// Force convention is positive-outward along the face normal, so the sign must flip.
-func writePressureBCs(b *sif.Builder, ids []int, pressurePa float64) {
-	for _, id := range ids {
-		b.Boundary(id, "Normal Force", -pressurePa)
+func writeSpringBCs(b *sif.Builder, sbs []SpringBC) {
+	for _, s := range sbs {
+		for _, id := range s.BIDs {
+			b.Boundary(id, "Spring", s.Stiffness)
+		}
 	}
 }

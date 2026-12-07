@@ -13,16 +13,37 @@ const (
 
 // BoundaryObject is one explicit face-scoped boundary condition in the multiphysics study.
 type BoundaryObject struct {
-	ID           string
-	Name         string
-	Kind         string
-	FaceRefs     []string
-	ForceN       float64
-	PressureMPa  float64
-	TemperatureK float64
-	HeatPowerW   float64
-	PotentialV   float64
-	Suppressed   bool
+	ID                  string
+	Name                string
+	Kind                string
+	FaceRefs            []string
+	ForceN              float64
+	ForceDir            [3]float64
+	PressureMPa         float64
+	Reversed            bool
+	DispX               *float64
+	DispY               *float64
+	DispZ               *float64
+	NormalTangential    bool
+	SpringStiffness     float64 // N/m^3
+	TemperatureK        float64
+	HeatPowerW          float64
+	HeatFluxWM2         float64
+	ConvectionHTC       float64 // W/(m^2*K)
+	ExternalTempK       float64 // K
+	Emissivity          float64
+	RadiationMode       string // "idealized" or "diffuse gray"
+	PotentialV          float64
+	ElectricFlux        float64 // C/m^2
+	SurfaceCharge       float64 // C/m^2
+	InfinityBC          bool
+	CapacitanceBody     int
+	CurrentDensityAM2   float64
+	Velocity            [3]float64
+	NoSlipWall          bool
+	ExternalPressurePa  float64
+	MagneticFluxDensity [3]float64
+	Suppressed          bool
 }
 
 // DefaultHeatEquation returns the reference steady-state Heat Equation solver configuration.
@@ -72,13 +93,17 @@ func MaterialPreset(name string) (MaterialObject, error) {
 	case "steel":
 		return newDefaultMaterial(), nil
 	case "aluminium":
-		return MaterialObject{Name: "aluminium", YoungGPa: 69, Poisson: 0.33, DensityGCm3: 2.70, ConductivityWMK: 205, HeatCapacityJkgK: 900, RelPermittivity: 1.0}, nil
+		return MaterialObject{Name: "aluminium", YoungGPa: 69, Poisson: 0.33, YieldMPa: 95, DensityGCm3: 2.70, ConductivityWMK: 205, HeatCapacityJkgK: 900, ThermalExpansion: 2.3e-5, ReferenceTempK: 293.15, RelPermittivity: 1.0, ElectricConductivity: 3.77e7, RelPermeability: 1.0}, nil
 	case "copper":
-		return MaterialObject{Name: "copper", YoungGPa: 117, Poisson: 0.34, DensityGCm3: 8.96, ConductivityWMK: 401, HeatCapacityJkgK: 385, RelPermittivity: 1.0}, nil
+		return MaterialObject{Name: "copper", YoungGPa: 117, Poisson: 0.34, YieldMPa: 70, DensityGCm3: 8.96, ConductivityWMK: 401, HeatCapacityJkgK: 385, ThermalExpansion: 1.65e-5, ReferenceTempK: 293.15, RelPermittivity: 1.0, ElectricConductivity: 5.96e7, RelPermeability: 1.0}, nil
 	case "silicon":
-		return MaterialObject{Name: "silicon", YoungGPa: 165, Poisson: 0.22, DensityGCm3: 2.33, ConductivityWMK: 149, HeatCapacityJkgK: 700, RelPermittivity: 11.7}, nil
+		return MaterialObject{Name: "silicon", YoungGPa: 165, Poisson: 0.22, YieldMPa: 120, DensityGCm3: 2.33, ConductivityWMK: 149, HeatCapacityJkgK: 700, ThermalExpansion: 2.6e-6, ReferenceTempK: 293.15, RelPermittivity: 11.7, ElectricConductivity: 1e-3, RelPermeability: 1.0}, nil
+	case "water":
+		return MaterialObject{Name: "water", DensityGCm3: 0.998, ConductivityWMK: 0.60, HeatCapacityJkgK: 4182, ThermalExpansion: 2.07e-4, ReferenceTempK: 293.15, RelPermittivity: 80.1, RelPermeability: 1.0, ViscosityPaS: 1.002e-3}, nil
+	case "air":
+		return MaterialObject{Name: "air", DensityGCm3: 0.001204, ConductivityWMK: 0.0257, HeatCapacityJkgK: 1005, ThermalExpansion: 3.43e-3, ReferenceTempK: 293.15, RelPermittivity: 1.0006, RelPermeability: 1.0, ViscosityPaS: 1.825e-5}, nil
 	default:
-		return MaterialObject{}, fmt.Errorf("femmodel: unknown material preset %q, want steel, aluminium, copper, or silicon", name)
+		return MaterialObject{}, fmt.Errorf("femmodel: unknown material preset %q, want steel, aluminium, copper, silicon, water, or air", name)
 	}
 }
 
@@ -107,6 +132,7 @@ func (a *Analysis) SetEquationEnabled(kind string, enabled bool) error {
 	if err != nil {
 		return err
 	}
+	a.equationsExplicit = true
 	if enabled {
 		a.insertEquationOrdered(def)
 		return nil

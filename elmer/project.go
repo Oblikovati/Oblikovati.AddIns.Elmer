@@ -58,6 +58,9 @@ func projectAnalysis(a *femmodel.Analysis) StudySettings {
 func elasticityProjection(a *femmodel.Analysis) (femmodel.EquationObject, bool) {
 	eqs := a.Equations()
 	if len(eqs) == 0 {
+		if a.EquationsConfigured() {
+			return femmodel.DefaultElasticityEquation(), true
+		}
 		return femmodel.DefaultElasticityEquation(), false
 	}
 	for _, eq := range eqs {

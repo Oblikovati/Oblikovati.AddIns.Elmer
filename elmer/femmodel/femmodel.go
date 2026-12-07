@@ -17,6 +17,12 @@ type SolverObject struct {
 	SimulationType     string
 	CoordinateSystem   string
 	SteadyStateMaxIter int
+	SteadyStateMinIter int
+	TimesteppingMethod string
+	BDFOrder           int
+	TimestepIntervals  int
+	TimestepSizes      float64
+	OutputIntervals    int
 }
 
 // newDefaultSolver returns the M1 default: a steady-state Cartesian 3D simulation converged in
@@ -41,43 +47,71 @@ func newDefaultMesh() MeshObject {
 // structural, thermal, and electrostatic engineering constants that the deck layer converts
 // to SI for ElmerSolver.
 type MaterialObject struct {
-	Name             string
-	YoungGPa         float64
-	Poisson          float64
-	DensityGCm3      float64
-	ConductivityWMK  float64
-	HeatCapacityJkgK float64
-	RelPermittivity  float64
+	Name                 string
+	YoungGPa             float64
+	Poisson              float64
+	YieldMPa             float64
+	DensityGCm3          float64
+	ConductivityWMK      float64
+	HeatCapacityJkgK     float64
+	ThermalExpansion     float64 // 1/K linear thermal expansion coefficient
+	ReferenceTempK       float64 // K strain-free reference temperature
+	RelPermittivity      float64
+	ElectricConductivity float64 // S/m
+	RelPermeability      float64
+	ViscosityPaS         float64 // Pa*s dynamic viscosity (>0 identifies a fluid body)
 }
 
-// newDefaultMaterial returns a steel fallback material: 210 GPa, Poisson 0.3, 7.9 g/cm3,
-// 45 W/(m*K) conductivity, 460 J/(kg*K) specific heat, and unit relative permittivity.
 func newDefaultMaterial() MaterialObject {
 	return MaterialObject{
-		Name:             "steel",
-		YoungGPa:         210,
-		Poisson:          0.3,
-		DensityGCm3:      7.9,
-		ConductivityWMK:  45,
-		HeatCapacityJkgK: 460,
-		RelPermittivity:  1.0,
+		Name:                 "steel",
+		YoungGPa:             210,
+		Poisson:              0.3,
+		YieldMPa:             250,
+		DensityGCm3:          7.9,
+		ConductivityWMK:      45,
+		HeatCapacityJkgK:     460,
+		ThermalExpansion:     1.2e-5,
+		ReferenceTempK:       293.15,
+		RelPermittivity:      1.0,
+		ElectricConductivity: 6.99e6,
+		RelPermeability:      1.0,
 	}
 }
 
-// EquationObject is one Elmer <Solver> equation block. Kind selects the physics ("elasticity" in
-// M1 — later milestones add more, which is why Analysis carries a slice of these even though M1
-// seeds exactly one). The Linear* fields configure the linear-system solve run inside each
-// steady-state iteration; SteadyStateTolerance gates the outer loop bounded by
-// SolverObject.SteadyStateMaxIter.
+// IsFluid reports whether m carries a positive dynamic viscosity, gating fluid equations
+// (such as Flow) to fluid bodies and solid mechanics to non-fluid bodies.
+func (m MaterialObject) IsFluid() bool {
+	return m.ViscosityPaS > 0
+}
+
 type EquationObject struct {
-	Kind                  string // "elasticity" (M1)
-	LinearSolverType      string
-	LinearIterativeMethod string
-	LinearPreconditioning string
-	LinearIterations      int
-	LinearTolerance       float64
-	SteadyStateTolerance  float64
-	CalculateStresses     bool
+	Kind                     string
+	Priority                 int
+	LinearSolverType         string
+	LinearDirectMethod       string
+	LinearIterativeMethod    string
+	LinearPreconditioning    string
+	LinearIterations         int
+	LinearTolerance          float64
+	SteadyStateTolerance     float64
+	CalculateStresses        bool
+	CalculatePrincipal       bool
+	CalculateStrains         bool
+	DisplaceMesh             *bool
+	PlaneStress              bool
+	EigenAnalysis            bool
+	EigenModes               int
+	SelfWeight               [3]float64
+	BodyHeatSourceWM3        float64
+	InitialTempK             float64
+	ChargeDensityCM3         float64
+	CalculateCapacitance     bool
+	NonlinearMaxIter         int
+	NonlinearTolerance       float64
+	NonlinearRelaxation      float64
+	NonlinearNewtonAfterIter int
+	NonlinearNewtonAfterTol  float64
 }
 
 // DefaultElasticityEquation returns the M1 reference elasticity solve: an iterative BiCGStab
@@ -130,29 +164,27 @@ func newDefaultLoadDefaults() LoadDefaults {
 // Analysis is the root aggregate: one Solver, Mesh, and default Material, one or more coupled
 // Equations, one LoadDefaults template, and optional explicit face-scoped Boundaries.
 type Analysis struct {
-	solver       SolverObject
-	mesh         MeshObject
-	material     MaterialObject
-	equations    []EquationObject
-	loadDefaults LoadDefaults
-	boundaries   []BoundaryObject
+	solver            SolverObject
+	mesh              MeshObject
+	material          MaterialObject
+	equations         []EquationObject
+	equationsExplicit bool
+	loadDefaults      LoadDefaults
+	boundaries        []BoundaryObject
 }
 
-// NewDefaultAnalysis returns the M1 reference study: steady-state Cartesian 3D solved in one
-// outer iteration, a 5 mm quadratic mesh, a steel-ish material, one elasticity equation with the
-// reference linear-solver settings, and a 1000 N default force load.
-//
-// Example:
-//
-//	a := femmodel.NewDefaultAnalysis()
-//	a.Solver().SimulationType // "steady state"
+// EquationsConfigured reports whether the analysis's equation list was explicitly initialized
+// or modified (distinguishing an intentionally empty equation list from a zero-value Analysis).
+func (a *Analysis) EquationsConfigured() bool { return a.equationsExplicit }
+
 func NewDefaultAnalysis() *Analysis {
 	return &Analysis{
-		solver:       newDefaultSolver(),
-		mesh:         newDefaultMesh(),
-		material:     newDefaultMaterial(),
-		equations:    []EquationObject{DefaultElasticityEquation()},
-		loadDefaults: newDefaultLoadDefaults(),
+		solver:            newDefaultSolver(),
+		mesh:              newDefaultMesh(),
+		material:          newDefaultMaterial(),
+		equations:         []EquationObject{DefaultElasticityEquation()},
+		equationsExplicit: true,
+		loadDefaults:      newDefaultLoadDefaults(),
 	}
 }
 
